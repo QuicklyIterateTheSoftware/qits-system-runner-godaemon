@@ -458,8 +458,8 @@ func TestAHaltedRolloverStartsNoSuccessor(t *testing.T) {
 // ---- the kernel log (qits-3206) and kvm (qits-2397) ----------------------------------------------
 
 var (
-	probe    = []string{"run", "--rm", "--network", "none", "--device", "/dev/kmsg:/dev/kmsg:r", "--cap-add", "SYSLOG", "-e", "QITS_SYSTEM_RUNNER_PRINT_VERSION=true", nextImage}
-	kvmProbe = []string{"run", "--rm", "--network", "none", "--device", "/dev/kvm", "-e", "QITS_SYSTEM_RUNNER_PRINT_VERSION=true", nextImage}
+	probe     = []string{"run", "--rm", "--network", "none", "--device", "/dev/kmsg:/dev/kmsg:r", "--cap-add", "SYSLOG", "-e", "QITS_SYSTEM_RUNNER_PRINT_VERSION=true", nextImage}
+	kvmProbe  = []string{"run", "--rm", "--network", "none", "--device", "/dev/kvm", "-e", "QITS_SYSTEM_RUNNER_PRINT_VERSION=true", nextImage}
 	fullBinds = []string{"/var/run/docker.sock:/var/run/docker.sock", "qits-system-runner-state-r1:/var/lib/qits-system-runner", "/sys/fs/cgroup:/qits/host-cgroup:ro"}
 )
 
@@ -578,4 +578,3 @@ func (f *fakeDocker) allString() string {
 	}
 	return b.String()
 }
-

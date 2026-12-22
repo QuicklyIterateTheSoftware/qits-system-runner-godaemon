@@ -2,12 +2,12 @@ package selfupdate
 
 import (
 	"context"
-	"errors"
-	"io/fs"
-	"log/slog"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -97,7 +97,9 @@ func (l *RegistryLogin) Pull(ctx context.Context, image string) string {
 }
 
 // PullImage is Pull under the leases area's Registry port.
-func (l *RegistryLogin) PullImage(ctx context.Context, image string) string { return l.Pull(ctx, image) }
+func (l *RegistryLogin) PullImage(ctx context.Context, image string) string {
+	return l.Pull(ctx, image)
+}
 
 // RegistryHost is the registry an image reference names, the auths key docker
 // looks its login up by: a first segment with a dot, a colon or localhost is

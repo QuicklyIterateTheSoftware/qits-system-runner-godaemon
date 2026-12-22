@@ -89,6 +89,7 @@ func (l *slowLeases) Running(context.Context) ([]runner.LeaseID, error)      { r
 func (l *slowLeases) OnAck(context.Context, protocol.Ack) error              { return nil }
 func (l *slowLeases) Estate(context.Context, protocol.Estate) error          { return nil }
 func (l *slowLeases) HoldWorkVolumes(context.Context, protocol.Estate) error { return nil }
+
 // Look reports every lease whose Converge returned as RUNNING, as docker would.
 func (l *slowLeases) Look(context.Context) (leases.Look, error) {
 	l.mu.Lock()

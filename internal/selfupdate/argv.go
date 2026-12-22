@@ -73,13 +73,17 @@ func oneLine(what, value string) (string, error) {
 }
 
 // RequireVersion is a runner version, as a container name and a label value take it.
-func RequireVersion(version string) (string, error) { return require(beltVersion, "runner version", version) }
+func RequireVersion(version string) (string, error) {
+	return require(beltVersion, "runner version", version)
+}
 
 // RequireImage is the image belt.
 func RequireImage(image string) (string, error) { return require(beltImage, "image", image) }
 
 // RequireRunnerID is a runner id, as a label value and a derived name take it.
-func RequireRunnerID(runnerID string) (string, error) { return require(beltName, "runner id", runnerID) }
+func RequireRunnerID(runnerID string) (string, error) {
+	return require(beltName, "runner id", runnerID)
+}
 
 // ContainerName is identity.ContainerName, belted: the install script composes the same string.
 func ContainerName(runnerID, version string) (string, error) {

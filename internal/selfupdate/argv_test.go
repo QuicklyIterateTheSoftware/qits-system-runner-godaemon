@@ -45,8 +45,8 @@ func self(labels map[string]string) SelfSpec {
 
 func systemSelf(binds, mounts []string, kernelLog, kvm bool) SelfSpec {
 	return SelfSpec{ID: "0123456789ab", Image: "sha256:old", Env: map[string]string{},
-		Labels:  map[string]string{"qits.system.runner.process": "r1", "qits.system.runner.version": "1"},
-		Binds:   binds, Mounts: mounts, Restart: "unless-stopped", Network: "default", KernelLog: kernelLog, KVM: kvm}
+		Labels: map[string]string{"qits.system.runner.process": "r1", "qits.system.runner.version": "1"},
+		Binds:  binds, Mounts: mounts, Restart: "unless-stopped", Network: "default", KernelLog: kernelLog, KVM: kvm}
 }
 
 func succ(version, image string, dns ...string) Successor {

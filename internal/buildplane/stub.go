@@ -8,7 +8,6 @@ import (
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/runner"
 )
 
-
 // Stub is the not-yet-ported area.
 type Stub struct {
 	env  runner.Env
