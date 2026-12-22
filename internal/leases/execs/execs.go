@@ -59,6 +59,13 @@ const (
 	CancelSettleSeconds = 2
 	// LookDeadline is how long docker may take over one look before a smaller limit.
 	LookDeadline = 8 * time.Second
+	// LongerLooks is how many times a look before a preparer's replacement
+	// is given twice the time of the last when that one timed out: up to 16
+	// times LookDeadline, two minutes, as long as docker's own deadline
+	// (qits-4294 second review, N7). A slow docker answers one in the end, so
+	// a kept preparer is replaced once nothing is seen to run in it, never
+	// because docker is slow.
+	LongerLooks = 4
 	// Backoff is how long a lease whose look timed out is left alone, doubled up to BackoffMax.
 	Backoff    = 30 * time.Second
 	BackoffMax = 5 * time.Minute
@@ -210,6 +217,13 @@ func (l *limit) backedOff(now time.Time) bool {
 }
 
 func (l *limit) answered() { l.mu.Lock(); l.timeouts = 0; l.mu.Unlock() }
+
+// longer is look doubled for each look that timed out since the last answer, LongerLooks times at most.
+func (l *limit) longer(look time.Duration) time.Duration {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return look << min(l.timeouts, LongerLooks)
+}
 
 func (l *limit) timedOut(now time.Time) time.Duration {
 	l.mu.Lock()
@@ -871,14 +885,15 @@ func (e *Execs) Set(leaseID string, look Look, set func()) *ShrinkWait {
 // WhenIdle runs act while no command runs in container and none starts in it,
 // else answers why not (qits-4734): ByWork when a command runs or starts, not
 // so when the look failed. A START that comes meanwhile waits, as for a held
-// shrink. Only this lease's limit is held, and only around act.
+// shrink. Only this lease's limit is held, and only around act. Each look
+// after one that timed out has twice its time (LongerLooks).
 func (e *Execs) WhenIdle(ctx context.Context, leaseID, container string, act func()) *ShrinkWait {
 	l := e.limitOf(leaseID)
 	starts := l.startsNow()
 	if l.backedOff(e.d.Now()) {
 		return &ShrinkWait{Why: "the last look into it timed out", Unanswered: true}
 	}
-	f := e.read(ctx, l, leaseID, container)
+	f := e.readWithin(ctx, l, leaseID, container, l.longer(e.look))
 	if f.unread != nil {
 		return &ShrinkWait{Why: "what runs in it could not be read: " + *f.unread, Unanswered: f.silent}
 	}
@@ -936,7 +951,11 @@ func (f found) waits(wanted int64, kept bool) *ShrinkWait {
 }
 
 func (e *Execs) read(ctx context.Context, l *limit, leaseID, container string) found {
-	ran := e.script(ctx, l, leaseID, container, Shrink, e.d.Base, e.d.Cgroup)
+	return e.readWithin(ctx, l, leaseID, container, e.look)
+}
+
+func (e *Execs) readWithin(ctx context.Context, l *limit, leaseID, container string, deadline time.Duration) found {
+	ran := e.scriptWithin(ctx, l, leaseID, container, deadline, Shrink, e.d.Base, e.d.Cgroup)
 	lines := linesOf(ran)
 	done := false
 	for _, line := range lines {
@@ -1014,11 +1033,16 @@ func (e *Execs) endLeftovers(ctx context.Context, l *limit, starts int64, leaseI
 }
 
 func (e *Execs) script(ctx context.Context, l *limit, leaseID, container, script string, args ...string) runner.DockerResult {
+	return e.scriptWithin(ctx, l, leaseID, container, e.look, script, args...)
+}
+
+func (e *Execs) scriptWithin(ctx context.Context, l *limit, leaseID, container string, deadline time.Duration, script string,
+	args ...string) runner.DockerResult {
 	command := append([]string{"sh", "-c", script, "qits-exec"}, args...)
-	ran := e.d.Docker.RunWithin(ctx, e.execArgv(container, false, command), e.look)
+	ran := e.d.Docker.RunWithin(ctx, e.execArgv(container, false, command), deadline)
 	if ran.TimedOut {
 		e.log.Warn(fmt.Sprintf("system-runner's look into lease %s did not answer within %ds; the next one is in %ds",
-			leaseID, int(e.look/time.Second), int(l.timedOut(e.d.Now())/time.Second)))
+			leaseID, int(deadline/time.Second), int(l.timedOut(e.d.Now())/time.Second)))
 	} else {
 		l.answered()
 	}

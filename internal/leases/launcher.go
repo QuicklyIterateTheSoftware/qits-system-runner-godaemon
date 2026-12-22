@@ -40,6 +40,16 @@ const (
 	// UnreadMax is how long a preparer that cannot be looked into is kept
 	// (qits-4734): nothing can run in one that is broken, so it is then replaced.
 	UnreadMax = 5 * time.Minute
+	// UnansweredMax is how long a kept preparer is kept while docker answers
+	// no look into it at all (qits-4294 second review, N7). The looks get
+	// longer each time one times out, up to execs.LookDeadlineMax, so a docker
+	// that is merely slow answers one long before this and the preparer is
+	// replaced only when nothing runs in it. One that answers no look of two
+	// minutes for an hour cannot start a release step in the preparer either,
+	// and every release request of the node waits for its new image meanwhile.
+	UnansweredMax = time.Hour
+	// UnansweredWarn is when that is warned of, once.
+	UnansweredWarn = 15 * time.Minute
 )
 
 // ShrinkCheck sets a container's smaller memory limit once it may (LeaseExecs, qits-4348).
@@ -59,6 +69,11 @@ type keptPreparer struct {
 	// looked is when it was last looked into: the time up to a look docker
 	// did not answer is not counted as unread (qits-4294 review, 13).
 	looked time.Time
+	// silentSince is since when docker has answered no look into it at all,
+	// zero while it answers; warned: that was warned of (qits-4294 second
+	// review, N7).
+	silentSince time.Time
+	warned      bool
 }
 
 type appliedMemory struct {
@@ -625,36 +640,50 @@ func (l *Launcher) run(ctx context.Context, entry protocol.LeaseEntry, images pr
 			return l.unable(leaseID, missing, !there)
 		}
 	}
-	// the old container goes, and the new one comes, in the lease's turn
-	if !l.inTurn(entry, policy, workVolume) {
-		return l.waits(ctx, entry, policy, there)
-	}
 	driver := l.docker.Driver
 	deadline := l.docker.Deadline
-	if there {
-		// Another spec, or one never started: the container goes, its volume stays.
-		var gone string
-		replace := func() {
-			l.mu.Lock()
-			mark, marked := l.replacing[leaseID]
-			l.replacing[leaseID] = seen.ID
-			l.mu.Unlock()
-			if !marked || mark != seen.ID {
-				l.saveReplacing()
-			}
-			settle := l.changes(leaseID)
-			defer settle()
-			gone = l.stopAndRemove(ctx, driver, name, deadline)
+	// Another spec, or one never started: the container goes, its volume stays.
+	var gone string
+	replace := func() {
+		l.mu.Lock()
+		mark, marked := l.replacing[leaseID]
+		l.replacing[leaseID] = seen.ID
+		l.mu.Unlock()
+		if !marked || mark != seen.ID {
+			l.saveReplacing()
 		}
-		if policy.Preparer() && seen.Running() && !seen.Goes() && !replacing {
-			// qits-4734: the old preparer runs on, on this lease's lane alone
-			if l.keepsPreparer(ctx, entry, name, replace) {
-				l.resize(ctx, entry, seen, name)
-				return of(protocol.LeaseRunning)
+		settle := l.changes(leaseID)
+		defer settle()
+		gone = l.stopAndRemove(ctx, driver, name, deadline)
+	}
+	if there && policy.Preparer() && seen.Running() && !seen.Goes() && !replacing {
+		// qits-4734: the old preparer runs on, on this lease's lane alone. Its
+		// new image is asked after, and its memory set, without a turn: it
+		// takes one only around its replacement (qits-4294 second review, N6).
+		switch l.keepsPreparer(ctx, entry, name, func() bool {
+			if !l.inTurn(entry, policy, workVolume) {
+				return false
 			}
-		} else {
+			replace()
+			return true
+		}) {
+		case preparerKept:
+			l.resize(ctx, entry, seen, name)
+			return of(protocol.LeaseRunning)
+		case preparerWaits:
+			l.resize(ctx, entry, seen, name)
+			return l.waits(ctx, entry, policy, there)
+		}
+	} else {
+		// the old container goes, and the new one comes, in the lease's turn
+		if !l.inTurn(entry, policy, workVolume) {
+			return l.waits(ctx, entry, policy, there)
+		}
+		if there {
 			replace()
 		}
+	}
+	if there {
 		if gone != "" {
 			// whatever docker's words: it is still there, and may run
 			return l.silent(leaseID, gone, seen.Stopped())
@@ -674,23 +703,46 @@ func (l *Launcher) run(ctx context.Context, entry protocol.LeaseEntry, images pr
 	return l.create(ctx, entry, policy, name, workVolume, mounts)
 }
 
-// keepsPreparer reports whether the preparer's old container keeps running
-// for now (qits-4734), else replace was run. Every release request of the
-// node needs it, so it goes only once the new image is here (gigabytes,
-// minutes on a slow line) and no command runs in it. A pull that fails is
-// tried again from a later estate, as the pulls say; one that cannot be looked
-// into for UnreadMax is replaced all the same. Never waits on the pull, and
-// holds nothing but this lease's lane and, around replace, its exec limit.
-func (l *Launcher) keepsPreparer(ctx context.Context, entry protocol.LeaseEntry, name string, replace func()) bool {
+// preparerFate is what keepsPreparer did with a running preparer of another spec.
+type preparerFate int
+
+const (
+	// preparerKept: the old container runs on for now.
+	preparerKept preparerFate = iota
+	// preparerReplaced: it went (or its removal is under way, as gone says).
+	preparerReplaced
+	// preparerWaits: it may go, but no turn was free: it runs on, and the
+	// lease is kicked once one is (qits-4294 second review, N6).
+	preparerWaits
+)
+
+// keepsPreparer decides whether the preparer's old container keeps running
+// for now (qits-4734), else runs replace, which reports false when the lease
+// has no turn and so did nothing. Every release request of the node needs it,
+// so it goes only once the new image is here (gigabytes, minutes on a slow
+// line) and no command runs in it. A pull that fails is tried again from a
+// later estate, as the pulls say; one that cannot be looked into for UnreadMax
+// is replaced all the same, and one that docker leaves every look into
+// unanswered for UnansweredMax too. Never waits on the pull, and holds nothing
+// but this lease's lane and, around replace, its exec limit.
+func (l *Launcher) keepsPreparer(ctx context.Context, entry protocol.LeaseEntry, name string, replace func() bool) preparerFate {
 	leaseID := entry.LeaseID
 	image := entry.Spec.Image
 	l.mu.Lock()
-	_, had := l.kept[leaseID]
+	was, had := l.kept[leaseID]
 	l.mu.Unlock()
-	keep := func(unread time.Time) {
+	keep := func(k keptPreparer) {
+		k.looked = l.now()
 		l.mu.Lock()
-		l.kept[leaseID] = keptPreparer{unread: unread, looked: l.now()}
+		l.kept[leaseID] = k
 		l.mu.Unlock()
+	}
+	gone := func() preparerFate {
+		if replace() {
+			return preparerReplaced
+		}
+		keep(was)
+		return preparerWaits
 	}
 	status := pulls.Status{Phase: pulls.Ready}
 	if !l.present(ctx, image) {
@@ -698,56 +750,77 @@ func (l *Launcher) keepsPreparer(ctx context.Context, entry protocol.LeaseEntry,
 	}
 	switch {
 	case status.IsFailed():
-		keep(time.Time{})
+		keep(keptPreparer{})
 		l.log.Warn(fmt.Sprintf("system-runner keeps lease %s's old container: could not pull %s: %s", leaseID, image,
 			names.Brief(status.Detail)))
-		return true
+		return preparerKept
 	case status.IsPulling():
-		keep(time.Time{})
+		keep(keptPreparer{})
 		if !had {
 			l.log.Info(fmt.Sprintf("system-runner keeps lease %s's old container until %s is pulled", leaseID, image))
 		}
-		return true
+		return preparerKept
 	}
 	if l.shrink == nil {
-		replace()
-		return false
+		return gone()
 	}
-	busy := l.shrink.WhenIdle(ctx, leaseID, name, replace)
+	turnless := false
+	busy := l.shrink.WhenIdle(ctx, leaseID, name, func() { turnless = !replace() })
 	if busy == nil {
-		return false
+		if turnless {
+			keep(was)
+			return preparerWaits
+		}
+		return preparerReplaced
 	}
+	now := l.now()
+	next := keptPreparer{}
 	// Only a look docker answered with an error counts as one that could not
 	// be read: on a slow node a look that times out, or is backed off after
 	// one, says nothing of the container, and replacing it would kill the
 	// release steps that run in it (qits-4294 review, 13); the time unread
 	// stands still meanwhile. One that found a command at work is an answer.
-	var unread time.Time
 	if !busy.ByWork {
-		l.mu.Lock()
-		was := l.kept[leaseID]
-		l.mu.Unlock()
-		unread = was.unread
-		if busy.Unanswered && !unread.IsZero() && !was.looked.IsZero() {
-			unread = unread.Add(l.now().Sub(was.looked))
+		next.unread = was.unread
+		if busy.Unanswered && !next.unread.IsZero() && !was.looked.IsZero() {
+			next.unread = next.unread.Add(now.Sub(was.looked))
 		}
 	}
 	if !busy.ByWork && !busy.Unanswered {
-		now := l.now()
-		if unread.IsZero() {
-			unread = now
+		if next.unread.IsZero() {
+			next.unread = now
 		}
-		if !now.Before(unread.Add(UnreadMax)) {
+		if !now.Before(next.unread.Add(UnreadMax)) {
 			l.log.Warn(fmt.Sprintf("system-runner replaces lease %s's container: %s", leaseID, busy.Why))
-			replace()
-			return false
+			return gone()
 		}
 	}
-	keep(unread)
+	if busy.Unanswered {
+		// qits-4294 second review, N7: the looks get longer each time one
+		// times out (execs.WhenIdle), so a slow docker answers one in the
+		// end; one that leaves every look unanswered for UnansweredMax cannot
+		// start a release step in it either, and it is replaced.
+		next.silentSince, next.warned = was.silentSince, was.warned
+		if next.silentSince.IsZero() {
+			next.silentSince = now
+		}
+		silent := now.Sub(next.silentSince)
+		if silent >= UnansweredMax {
+			l.log.Warn(fmt.Sprintf("system-runner replaces lease %s's container: docker answered no look into it for %d min (%s)",
+				leaseID, int64(silent/time.Minute), busy.Why))
+			return gone()
+		}
+		if silent >= UnansweredWarn && !next.warned {
+			next.warned = true
+			l.log.Warn(fmt.Sprintf("system-runner keeps lease %s's old container, as docker answered no look into it for %d min; it is replaced after %d min of that",
+				leaseID, int64(silent/time.Minute), int64(UnansweredMax/time.Minute)))
+		}
+	}
+	keep(next)
 	if !had {
 		l.log.Info(fmt.Sprintf("system-runner keeps lease %s's old container: %s", leaseID, busy.Why))
 	}
-	return true
+	return preparerKept
 }
 
 // resume is a container of the entry's own spec that docker made and never
