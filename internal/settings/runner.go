@@ -100,11 +100,17 @@ type Cgroup struct {
 }
 
 // Meminfo, PressureMemory and Loadavg sit beside vmstat.
-func (c Cgroup) Meminfo() string { return filepath.Join(filepath.Dir(c.Vmstat), "meminfo") }
-func (c Cgroup) PressureMemory() string {
-	return filepath.Join(filepath.Dir(c.Vmstat), "pressure", "memory")
-}
+func (c Cgroup) Meminfo() string        { return filepath.Join(filepath.Dir(c.Vmstat), "meminfo") }
+func (c Cgroup) PressureMemory() string { return c.Pressure("memory") }
+
 func (c Cgroup) Loadavg() string { return filepath.Join(filepath.Dir(c.Vmstat), "loadavg") }
+
+// Pressure is the physical host's PSI file of resource: "memory", "cpu" or
+// "io" (qits-4386), beside vmstat, since /proc/pressure is not namespaced.
+// Java: CgroupSettings.pressure.
+func (c Cgroup) Pressure(resource string) string {
+	return filepath.Join(filepath.Dir(c.Vmstat), "pressure", resource)
+}
 
 // KernelLog is the kernel log reader's paths. Device "" is off (KMSG set empty).
 // Java: KernelLogSettings.

@@ -139,7 +139,8 @@ func TestTheRunnersOwnDefaults(t *testing.T) {
 		!r.ClaudeHandover || r.Volumes != (ExternalVolumes{}) {
 		t.Fatalf("%+v", r)
 	}
-	if r.Cgroup.Meminfo() != "/proc/meminfo" || r.Cgroup.PressureMemory() != "/proc/pressure/memory" {
+	if r.Cgroup.Meminfo() != "/proc/meminfo" || r.Cgroup.PressureMemory() != "/proc/pressure/memory" ||
+		r.Cgroup.Pressure("cpu") != "/proc/pressure/cpu" || r.Cgroup.Pressure("io") != "/proc/pressure/io" {
 		t.Fatal(r.Cgroup)
 	}
 }

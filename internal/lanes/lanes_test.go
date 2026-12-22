@@ -1,8 +1,12 @@
 package lanes
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"log/slog"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -50,17 +54,44 @@ func TestCoalesceKeepsOnlyTheNewestPendingJobOfASlot(t *testing.T) {
 	}
 }
 
-func TestAPanickingJobNeverTakesItsLaneDown(t *testing.T) {
-	l := New(context.Background())
+func TestAPanickingJobNeverTakesItsLaneDownAndIsLogged(t *testing.T) {
+	var buf syncBuffer
+	l := New(context.Background(), WithLogger(slog.New(slog.NewJSONHandler(&buf, nil))))
 	defer l.Close()
-	l.Submit("k", func(context.Context) { panic("boom") })
+	l.Submit("lease/a", func(context.Context) { panic("boom") })
 	ok := make(chan struct{})
-	l.Submit("k", func(context.Context) { close(ok) })
+	l.Submit("lease/a", func(context.Context) { close(ok) })
 	select {
 	case <-ok:
 	case <-time.After(2 * time.Second):
 		t.Fatal("the lane died")
 	}
+	var line map[string]any
+	if err := json.Unmarshal([]byte(buf.String()), &line); err != nil {
+		t.Fatal(buf.String(), err)
+	}
+	if line["level"] != "ERROR" || line["lane"] != "lease/a" || line["panic"] != "boom" ||
+		!strings.Contains(line["msg"].(string), "lease/a") || !strings.Contains(line["stack"].(string), "lanes.") {
+		t.Fatal(line)
+	}
+}
+
+// syncBuffer is a bytes.Buffer safe to write from a lane and read from the test.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
 }
 
 func TestClosedLanesRefuseWork(t *testing.T) {

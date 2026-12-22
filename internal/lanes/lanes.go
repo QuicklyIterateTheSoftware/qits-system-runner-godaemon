@@ -11,6 +11,9 @@ package lanes
 
 import (
 	"context"
+	"fmt"
+	"log/slog"
+	"runtime/debug"
 	"sync"
 )
 
@@ -33,12 +36,29 @@ type Lanes struct {
 	wg     sync.WaitGroup
 	closed bool
 	busy   int
+	log    *slog.Logger
+}
+
+// Option configures New.
+type Option func(*Lanes)
+
+// WithLogger is the logger a recovered panic is logged to (at ERROR, with the
+// lane's key, the panic's value and the stack). Without it, slog.Default().
+func WithLogger(log *slog.Logger) Option {
+	return func(l *Lanes) {
+		if log != nil {
+			l.log = log
+		}
+	}
 }
 
 // New is an empty set of lanes; every job's ctx ends when Close is called.
-func New(parent context.Context) *Lanes {
+func New(parent context.Context, opts ...Option) *Lanes {
 	ctx, cancel := context.WithCancel(parent)
-	l := &Lanes{ctx: ctx, cancel: cancel, lanes: map[string]*lane{}}
+	l := &Lanes{ctx: ctx, cancel: cancel, lanes: map[string]*lane{}, log: slog.Default()}
+	for _, o := range opts {
+		o(l)
+	}
 	return l
 }
 
@@ -106,15 +126,25 @@ func (l *Lanes) drain(key string, ln *lane) {
 		j := ln.pending[0]
 		ln.pending = ln.pending[1:]
 		l.mu.Unlock()
-		func() {
-			defer func() { _ = recover() }() // a panicking job never takes its lane down
-			if l.ctx.Err() == nil {
-				j.fn(l.ctx)
-			}
-		}()
+		l.run(key, j)
 		l.mu.Lock()
 		l.busy--
 		l.mu.Unlock()
+	}
+}
+
+// run is one job; a panic in it never takes its lane down, and is logged: the
+// job's work is lost, which nobody would know otherwise.
+func (l *Lanes) run(key string, j *job) {
+	defer func() {
+		if v := recover(); v != nil {
+			l.log.Error(fmt.Sprintf("system-runner lost a job on lane %s to a panic: %v", key, v),
+				slog.String("lane", key), slog.String("panic", fmt.Sprint(v)),
+				slog.String("stack", string(debug.Stack())))
+		}
+	}()
+	if l.ctx.Err() == nil {
+		j.fn(l.ctx)
 	}
 }
 
