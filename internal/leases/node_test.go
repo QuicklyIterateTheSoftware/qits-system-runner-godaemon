@@ -74,6 +74,14 @@ type node struct {
 	answers    map[string]fakedocker.Answer
 	seq        int
 	format     string
+	// shrink is what the look before a smaller memory limit answers (execs.Shrink).
+	shrink string
+}
+
+func (n *node) shrinkLook(out string) {
+	n.mu.Lock()
+	n.shrink = out
+	n.mu.Unlock()
 }
 
 func newNode(t *testing.T) *node {
@@ -235,7 +243,10 @@ func (n *node) answer(args []string) (fakedocker.Answer, bool) {
 		return fakedocker.Answer{Out: n.logs[c.id]}, true
 	case "exec":
 		// the shrink's look into a container: nothing runs, nothing holds the memory
-		return fakedocker.Answer{Out: "done\n"}, true
+		if n.shrink == "" {
+			return fakedocker.Answer{Out: "need 1048576\ndone\n"}, true
+		}
+		return fakedocker.Answer{Out: n.shrink}, true
 	case "volume-inspect":
 		vols := n.fake.Volumes()
 		if _, ok := vols[last]; !ok {
