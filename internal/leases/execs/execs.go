@@ -22,10 +22,12 @@
 package execs
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"fmt"
 	"log/slog"
+	"os/exec"
 	"regexp"
 	"sort"
 	"strconv"
@@ -76,9 +78,6 @@ const (
 	MinSecret = 6
 	// FileSuffix is what a secret's variable becomes when it is a file.
 	FileSuffix = "_FILE"
-	// WatchDeadline bounds a watcher's docker exec: the STATES poll settles a
-	// command that outlives it.
-	WatchDeadline = 24 * time.Hour
 )
 
 var (
@@ -118,6 +117,40 @@ func Forked(ctx context.Context, argv []string, stdin string, deadline time.Dura
 	return runner.DockerResult{ExitCode: ran.ExitCode, Stdout: ran.Stdout, Stderr: ran.StderrTail, StdoutTruncated: ran.StdoutTruncated}
 }
 
+// WatchRun runs a watcher's docker exec until it ends or ctx does, telling
+// pid its process id once it started; ok is exit 0.
+type WatchRun func(ctx context.Context, argv []string, pid func(int)) (stdout string, ok bool)
+
+// watchCap bounds what a watcher keeps of its stdout: one States line.
+const watchCap = 64 * 1024
+
+// Watched is the production WatchRun: the docker CLI forked directly, as the
+// Java's ProcessBuilder, so its pid is known (Watches) and it is killed when
+// ctx ends. Stderr is discarded.
+func Watched(ctx context.Context, argv []string, pid func(int)) (string, bool) {
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	out := &capped{max: watchCap}
+	cmd.Stdout = out
+	if err := cmd.Start(); err != nil {
+		return "", false
+	}
+	pid(cmd.Process.Pid)
+	err := cmd.Wait()
+	return out.String(), err == nil
+}
+
+type capped struct {
+	bytes.Buffer
+	max int
+}
+
+func (c *capped) Write(p []byte) (int, error) {
+	if room := c.max - c.Len(); room > 0 {
+		c.Buffer.Write(p[:min(len(p), room)])
+	}
+	return len(p), nil
+}
+
 // Deps is what Execs needs; nil funcs read as "none".
 type Deps struct {
 	Docker     *runner.Docker
@@ -139,6 +172,8 @@ type Deps struct {
 	Exited func(leaseID string, report protocol.ExecReport)
 	// RunStdin runs a START; Forked when nil.
 	RunStdin RunStdin
+	// WatchRun runs a watcher's docker exec; Watched when nil.
+	WatchRun WatchRun
 	Log      *slog.Logger
 	Now      func() time.Time
 	// Base, Shm, Cgroup and Work are a suite's; "" is the production default
@@ -194,6 +229,7 @@ type Execs struct {
 	secrets  map[string][]string
 	limits   map[string]*limit
 	watchers map[string]context.CancelFunc
+	pids     map[string]int
 	closed   bool
 }
 
@@ -211,6 +247,9 @@ func New(d Deps) *Execs {
 	if d.RunStdin == nil {
 		d.RunStdin = Forked
 	}
+	if d.WatchRun == nil {
+		d.WatchRun = Watched
+	}
 	if d.Now == nil {
 		d.Now = time.Now
 	}
@@ -222,7 +261,7 @@ func New(d Deps) *Execs {
 	if look <= 0 {
 		look = LookDeadline
 	}
-	return &Execs{d: d, log: log, look: look, secrets: map[string][]string{}, limits: map[string]*limit{}, watchers: map[string]context.CancelFunc{}}
+	return &Execs{d: d, log: log, look: look, secrets: map[string][]string{}, limits: map[string]*limit{}, watchers: map[string]context.CancelFunc{}, pids: map[string]int{}}
 }
 
 func result(requestID string, status protocol.DockerStatus, detail string) protocol.ExecResult {
@@ -442,6 +481,7 @@ func (e *Execs) watch(leaseID, execID, container string) {
 	}
 	if prior := e.watchers[key]; prior != nil {
 		prior()
+		delete(e.pids, key)
 	}
 	e.watchers[key] = cancel
 	e.mu.Unlock()
@@ -453,17 +493,24 @@ func (e *Execs) watch(leaseID, execID, container string) {
 			}
 			cancel()
 		}()
-		ran := e.d.Docker.RunWithin(ctx, argv, WatchDeadline)
+		stdout, ok := e.d.WatchRun(ctx, argv, func(pid int) {
+			e.mu.Lock()
+			if ctx.Err() == nil {
+				e.pids[key] = pid
+			}
+			e.mu.Unlock()
+		})
 		e.mu.Lock()
 		closed := e.closed || ctx.Err() != nil
-		if e.watchers[key] != nil && ctx.Err() == nil {
+		if ctx.Err() == nil {
 			delete(e.watchers, key)
+			delete(e.pids, key)
 		}
 		e.mu.Unlock()
-		if closed || !ran.OK() {
+		if closed || !ok {
 			return
 		}
-		for _, line := range ParseLines(ran.Stdout) {
+		for _, line := range ParseLines(stdout) {
 			if line.Report.ExecID == execID && line.Report.State != protocol.ExecStateRunning {
 				e.d.Exited(leaseID, line.Report)
 				return
@@ -1099,6 +1146,7 @@ func (e *Execs) Retain(running []string) {
 		if !keep[lease(k)] {
 			cancel()
 			delete(e.watchers, k)
+			delete(e.pids, k)
 		}
 	}
 }
@@ -1118,7 +1166,21 @@ func (e *Execs) Close() {
 	for k, cancel := range e.watchers {
 		cancel()
 		delete(e.watchers, k)
+		delete(e.pids, k)
 	}
+}
+
+// Watches reports whether pid is a watcher's docker exec, open for as long as
+// its command runs: the slow-call log skips it (wiring.ExecWatchers).
+func (e *Execs) Watches(pid int) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, p := range e.pids {
+		if p == pid {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *Execs) dir(execID string) string        { return e.d.Base + execID }

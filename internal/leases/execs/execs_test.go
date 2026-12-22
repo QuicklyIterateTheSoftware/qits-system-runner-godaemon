@@ -1215,3 +1215,27 @@ func TestIsSecret(t *testing.T) {
 		eq(t, want, IsSecret(k), k)
 	}
 }
+
+// qits-4386: a watcher's docker exec is open for as long as its command runs,
+// so the slow-call log skips its process (Java: LeaseExecs.watches).
+func TestAWatchersDockerExecIsKnownByItsPidWhileItsCommandRuns(t *testing.T) {
+	shells(t, func(t *testing.T, h *harness) {
+		pids := make(chan int, 1)
+		x := h.newExecs(filepath.Join(h.dir, "docker"), func(d *Deps) {
+			d.Exited = func(string, protocol.ExecReport) {}
+			d.WatchRun = func(ctx context.Context, argv []string, pid func(int)) (string, bool) {
+				return Watched(ctx, argv, func(p int) { pid(p); pids <- p })
+			}
+		})
+		status(t, protocol.StatusOK, h.askOn(x, ask{op: protocol.ExecStart, execID: "w-long", workdir: h.work, argv: []string{"sleep", "300"}}))
+		pid := <-pids
+		if !x.Watches(pid) || x.Watches(os.Getpid()) {
+			t.Fatal("watches")
+		}
+		x.Close()
+		if x.Watches(pid) {
+			t.Fatal("closed")
+		}
+		h.cancel("w-long")
+	})
+}
