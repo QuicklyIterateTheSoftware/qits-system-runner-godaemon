@@ -76,6 +76,7 @@ type slowLeases struct {
 	events   []event
 	releaseA chan struct{}
 	slowID   string
+	running  map[string]bool
 }
 
 func (l *slowLeases) record(what, id string) {
@@ -88,7 +89,29 @@ func (l *slowLeases) Running(context.Context) ([]runner.LeaseID, error)      { r
 func (l *slowLeases) OnAck(context.Context, protocol.Ack) error              { return nil }
 func (l *slowLeases) Estate(context.Context, protocol.Estate) error          { return nil }
 func (l *slowLeases) HoldWorkVolumes(context.Context, protocol.Estate) error { return nil }
-func (l *slowLeases) Look(context.Context) (leases.Look, error)              { return leases.Look{}, nil }
+// Look reports every lease whose Converge returned as RUNNING, as docker would.
+func (l *slowLeases) Look(context.Context) (leases.Look, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var look leases.Look
+	for id := range l.running {
+		look.Leases = append(look.Leases, protocol.LeaseReport{LeaseID: id, State: protocol.LeaseRunning})
+	}
+	return look, nil
+}
+
+func (l *slowLeases) setRunning(id string, running bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.running == nil {
+		l.running = map[string]bool{}
+	}
+	if running {
+		l.running[id] = true
+	} else {
+		delete(l.running, id)
+	}
+}
 func (l *slowLeases) Converge(_ context.Context, e protocol.LeaseEntry, _ protocol.SlotImages) leases.Outcome {
 	what := "converge"
 	if e.Memory != nil {
@@ -98,10 +121,12 @@ func (l *slowLeases) Converge(_ context.Context, e protocol.LeaseEntry, _ protoc
 	if e.LeaseID == l.slowID {
 		<-l.releaseA // the 47 s volume create
 	}
+	l.setRunning(e.LeaseID, true)
 	l.record(what+" done", e.LeaseID)
 	return leases.Outcome{State: protocol.LeaseRunning, Running: true}
 }
 func (l *slowLeases) Remove(_ context.Context, id runner.LeaseID) leases.Outcome {
+	l.setRunning(string(id), false)
 	l.record("remove", string(id))
 	return leases.Outcome{State: protocol.LeaseEnded}
 }
@@ -320,5 +345,169 @@ func TestEveryDomainGoldenFrameIsDispatchedWithoutPanic(t *testing.T) {
 	caps := d.Capabilities(ctx, session.HostFacts{Docker: true, Arch: "amd64", OS: "linux"})
 	if *caps.CredentialVolume != "qits-system-runner-dot-claude-abc12345" || !caps.Buildkit || !caps.ReleaseIsolation {
 		t.Fatalf("%+v", caps)
+	}
+}
+
+// scriptedLeases answers Converge and Look as a test says.
+type scriptedLeases struct {
+	leases.Stub
+	mu      sync.Mutex
+	outcome leases.Outcome
+	reports []protocol.LeaseReport
+	stopped bool
+	calls   []string
+}
+
+func (l *scriptedLeases) Running(context.Context) ([]runner.LeaseID, error)      { return nil, nil }
+func (l *scriptedLeases) OnAck(context.Context, protocol.Ack) error              { return nil }
+func (l *scriptedLeases) Estate(context.Context, protocol.Estate) error          { return nil }
+func (l *scriptedLeases) HoldWorkVolumes(context.Context, protocol.Estate) error { return nil }
+func (l *scriptedLeases) Converge(context.Context, protocol.LeaseEntry, protocol.SlotImages) leases.Outcome {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.outcome
+}
+func (l *scriptedLeases) Look(context.Context) (leases.Look, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return leases.Look{Leases: slices.Clone(l.reports)}, nil
+}
+func (l *scriptedLeases) StopAll(context.Context) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.calls = append(l.calls, "leases stopped")
+}
+func (l *scriptedLeases) set(o leases.Outcome, reports ...protocol.LeaseReport) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.outcome, l.reports = o, reports
+}
+
+func lastInventory(s *fakeSession) (protocol.Inventory, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := len(s.sent) - 1; i >= 0; i-- {
+		if inv, ok := s.sent[i].(protocol.Inventory); ok {
+			return inv, true
+		}
+	}
+	return protocol.Inventory{}, false
+}
+
+// A convergence docker did not answer for releases no slot: the look decides
+// from what docker lists, and a container docker did not answer an inspect of
+// is listed as last known (qits-4383). Java: EstateReconcileTest
+// .aRestartWhileDockerAnswersNothingFailsNoRunningLease (the dispatcher's part).
+func TestASilentConvergenceKeepsTheSlotUntilDockerListsTheLeaseGone(t *testing.T) {
+	l := &scriptedLeases{}
+	l.set(leases.Outcome{State: protocol.LeaseRunning, Running: true},
+		protocol.LeaseReport{LeaseID: "lease-a", State: protocol.LeaseRunning})
+	d, s := newDispatcher(t, l)
+	ctx := context.Background()
+	d.OnSessionStart(ctx, s, nil)
+	d.OnAck(ctx, protocol.Ack{CapabilityVersion: 1, Slots: 4}, s)
+	d.OnFrame(ctx, protocol.Estate{Leases: []protocol.LeaseEntry{entry("lease-a", nil)}}, s)
+	waitFor(t, "lease A held", func() bool { return slices.Contains(s.Held(), "lease-a") })
+
+	why := "waits for docker: docker inspect did not answer within 10s"
+	l.set(leases.Outcome{State: protocol.LeaseStarting, Detail: &why, Silent: true},
+		protocol.LeaseReport{LeaseID: "lease-a", State: protocol.LeaseRunning})
+	d.Kick("lease-a")
+	<-d.lanes.Barrier([]string{LeaseLane("lease-a")})
+	<-d.lanes.Barrier([]string{laneReport})
+	if !slices.Contains(s.Held(), "lease-a") {
+		t.Fatal("a convergence docker did not answer for released the slot")
+	}
+
+	l.set(leases.Outcome{State: protocol.LeaseStarting, Detail: &why, Silent: true})
+	d.Report(false)
+	waitFor(t, "the slot released once docker lists no container", func() bool { return !slices.Contains(s.Held(), "lease-a") })
+}
+
+// A convergence docker answered that the lease does not run releases its slot at once.
+func TestAnAnsweredConvergenceThatDoesNotRunReleasesTheSlot(t *testing.T) {
+	l := &scriptedLeases{}
+	l.set(leases.Outcome{State: protocol.LeaseRunning, Running: true},
+		protocol.LeaseReport{LeaseID: "lease-a", State: protocol.LeaseRunning})
+	d, s := newDispatcher(t, l)
+	ctx := context.Background()
+	d.OnSessionStart(ctx, s, nil)
+	d.OnAck(ctx, protocol.Ack{CapabilityVersion: 1, Slots: 4}, s)
+	d.OnFrame(ctx, protocol.Estate{Leases: []protocol.LeaseEntry{entry("lease-a", nil)}}, s)
+	waitFor(t, "lease A held", func() bool { return slices.Contains(s.Held(), "lease-a") })
+	why := "no such image"
+	l.set(leases.Outcome{State: protocol.LeaseFailed, Failed: true, Detail: &why},
+		protocol.LeaseReport{LeaseID: "lease-a", State: protocol.LeaseRunning})
+	d.Kick("lease-a")
+	waitFor(t, "the slot released", func() bool { return !slices.Contains(s.Held(), "lease-a") })
+}
+
+// A held lease docker no longer lists as running is released by the look, as
+// one that exited by itself. Java: SystemRunnerDomain.look.
+func TestAHeldLeaseThatExitedIsReleasedByTheLook(t *testing.T) {
+	l := &scriptedLeases{}
+	l.set(leases.Outcome{State: protocol.LeaseRunning, Running: true},
+		protocol.LeaseReport{LeaseID: "lease-a", State: protocol.LeaseRunning})
+	d, s := newDispatcher(t, l)
+	ctx := context.Background()
+	d.OnSessionStart(ctx, s, nil)
+	d.OnAck(ctx, protocol.Ack{CapabilityVersion: 1, Slots: 4}, s)
+	d.OnFrame(ctx, protocol.Estate{Leases: []protocol.LeaseEntry{entry("lease-a", nil)}}, s)
+	waitFor(t, "lease A held", func() bool { return slices.Contains(s.Held(), "lease-a") })
+	l.set(leases.Outcome{State: protocol.LeaseRunning, Running: true},
+		protocol.LeaseReport{LeaseID: "lease-a", State: protocol.LeaseExited, ExitCode: protocol.Ptr(0)})
+	d.Report(false)
+	waitFor(t, "the slot released", func() bool { return !slices.Contains(s.Held(), "lease-a") })
+	waitFor(t, "the exit reported", func() bool {
+		inv, ok := lastInventory(s)
+		return ok && len(inv.Leases) == 1 && inv.Leases[0].State == protocol.LeaseExited
+	})
+}
+
+// A container docker lists as made and not started is reported STARTING with
+// the reason the convergence gave (qits-4383).
+func TestAStartingContainerIsReportedWithTheReasonItWaits(t *testing.T) {
+	l := &scriptedLeases{}
+	why := "waits for docker: docker start did not answer within 120s"
+	l.set(leases.Outcome{State: protocol.LeaseStarting, Detail: &why, Silent: true},
+		protocol.LeaseReport{LeaseID: "lease-a", State: protocol.LeaseStarting})
+	d, s := newDispatcher(t, l)
+	ctx := context.Background()
+	d.OnSessionStart(ctx, s, nil)
+	d.OnAck(ctx, protocol.Ack{CapabilityVersion: 1, Slots: 4}, s)
+	d.OnFrame(ctx, protocol.Estate{Leases: []protocol.LeaseEntry{entry("lease-a", nil)}}, s)
+	waitFor(t, "STARTING with its reason", func() bool {
+		inv, ok := lastInventory(s)
+		return ok && len(inv.Leases) == 1 && inv.Leases[0].State == protocol.LeaseStarting &&
+			inv.Leases[0].Detail != nil && *inv.Leases[0].Detail == why
+	})
+}
+
+// leavingEdge records when the node left the private network.
+type leavingEdge struct {
+	edge.Stub
+	l *scriptedLeases
+}
+
+func (e *leavingEdge) LeaveNetwork(context.Context) {
+	e.l.mu.Lock()
+	defer e.l.mu.Unlock()
+	e.l.calls = append(e.l.calls, "left the network")
+}
+
+// A deleted target's runner takes its node off the private network, after its
+// leases stopped (qits-4390). Java: EstateReconcileTest.aDecommissionReachesTheNodesTunnel.
+func TestADecommissionTakesTheNodeOffThePrivateNetworkLast(t *testing.T) {
+	l := &scriptedLeases{}
+	s := newFakeSession()
+	env := runner.Env{Settings: settings.Settings{RunnerID: "abc12345", Slots: 4, DockerTimeout: time.Second},
+		Docker: fakeDocker(), Log: logging.Discard(), Session: s, Version: "dev"}
+	d := New(context.Background(), env, Areas{
+		Leases: l, Housekeeping: housekeeping.NewStub(env, nil), BuildPlane: buildplane.NewStub(env),
+		NodeMirror: nodemirror.NewStub(env), Edge: &leavingEdge{l: l}, SignIns: signin.NewStub(env), Facts: facts.NewStub(env),
+	}, Timing{})
+	d.OnDecommission(context.Background(), s)
+	if !slices.Equal(l.calls, []string{"leases stopped", "left the network"}) {
+		t.Fatal(l.calls)
 	}
 }

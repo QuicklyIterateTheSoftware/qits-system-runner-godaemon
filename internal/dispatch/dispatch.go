@@ -115,11 +115,15 @@ type Dispatcher struct {
 	entries           map[runner.LeaseID]protocol.LeaseEntry
 	outcomes          map[runner.LeaseID]leases.Outcome
 	known             map[runner.LeaseID]bool
-	lastInventory     []byte
-	engineID          *string
-	engineHost        *string
-	ticking           bool
-	factsStarted      bool
+	// settled is, per lease, the value of convergences when its last
+	// convergence ended: a look that began before it does not release its slot.
+	settled       map[runner.LeaseID]uint64
+	convergences  uint64
+	lastInventory []byte
+	engineID      *string
+	engineHost    *string
+	ticking       bool
+	factsStarted  bool
 
 	decommissioning atomic.Bool
 	closing         atomic.Bool
@@ -132,10 +136,12 @@ var _ session.Domain = (*Dispatcher)(nil)
 // New is the dispatcher over areas. env.Kick and env.Report should be wired to
 // the dispatcher's own Kick and Report (wiring does this).
 func New(ctx context.Context, env runner.Env, a Areas, timing Timing) *Dispatcher {
+	log := env.Logger("dispatch")
 	d := &Dispatcher{
-		env: env, a: a, timing: timing, log: env.Logger("dispatch"),
-		lanes:     lanes.New(ctx),
+		env: env, a: a, timing: timing, log: log,
+		lanes:     lanes.New(ctx, lanes.WithLogger(log)),
 		entries:   map[runner.LeaseID]protocol.LeaseEntry{},
+		settled:   map[runner.LeaseID]uint64{},
 		outcomes:  map[runner.LeaseID]leases.Outcome{},
 		known:     map[runner.LeaseID]bool{},
 		stopTicks: make(chan struct{}),
@@ -394,8 +400,21 @@ func (d *Dispatcher) onExec(ctx context.Context, r protocol.Exec, s runner.Sessi
 // Quiescent reports no work queued or running on any lane.
 func (d *Dispatcher) Quiescent() bool { return d.lanes.Busy() == 0 }
 
-// OnDecommission stops every lane and the running lease containers.
+// NetworkLeaver is what an area that put the node on the private network
+// implements to take it off again when the target is deleted (qits-4390): the
+// edge area's NodeTunnelUpdate.leave. Optional: the dispatcher asks
+// Areas.Edge for it, so the Edge interface is unchanged. LeaveNetwork must
+// never panic and must return within about a minute.
+type NetworkLeaver interface {
+	LeaveNetwork(ctx context.Context)
+}
+
+// OnDecommission stops every lane and the running lease containers, and then,
+// whatever happened before, takes the node off the private network (qits-4390).
 func (d *Dispatcher) OnDecommission(ctx context.Context, _ runner.Session) {
+	if leaver, ok := d.a.Edge.(NetworkLeaver); ok {
+		defer leaver.LeaveNetwork(ctx)
+	}
 	d.decommissioning.Store(true)
 	d.mu.Lock()
 	d.live = false
@@ -591,13 +610,15 @@ func (d *Dispatcher) convergeLease(ctx context.Context, id runner.LeaseID) {
 		delete(d.outcomes, id)
 		delete(d.known, id)
 	}
+	d.convergences++
+	d.settled[id] = d.convergences
 	s := d.sess
 	d.mu.Unlock()
 	if s != nil {
 		held := slices.Contains(s.Held(), id)
 		if outcome.Running && !held {
 			s.Taken(id)
-		} else if !outcome.Running && held {
+		} else if !outcome.Running && !outcome.Silent && held { // else the look decides (qits-4383)
 			s.Released(id)
 		}
 	}
@@ -618,19 +639,71 @@ func (d *Dispatcher) Report(force bool) {
 // Inventory assembles the inventory now; false when it must not be sent (the
 // listing failed). Java: SystemRunnerDomain.sendInventory.
 func (d *Dispatcher) Inventory(ctx context.Context) (protocol.Inventory, bool) {
+	look, ok := d.look(ctx)
+	if !ok {
+		return protocol.Inventory{}, false
+	}
+	return d.inventoryOf(ctx, look), true
+}
+
+func (d *Dispatcher) look(ctx context.Context) (leases.Look, bool) {
 	look, err := d.a.Leases.Look(ctx)
 	if err != nil {
 		d.log.Debug("system-runner could not look at its leases: " + err.Error())
-		return protocol.Inventory{}, false
+		return leases.Look{}, false
 	}
+	return look, true
+}
+
+// releaseGone releases the slot of every held lease docker no longer reports
+// running: one that exited by itself, or one the reconcile removed. A lease
+// whose container docker did not answer an inspect of is reported RUNNING or
+// STARTING as last known (qits-4383) and keeps its slot, as does one whose
+// lease lane has work or ended a convergence after the look began: that
+// convergence decides. Java: SystemRunnerDomain.look.
+func (d *Dispatcher) releaseGone(look leases.Look, began uint64) {
+	d.mu.Lock()
+	s := d.sess
+	d.mu.Unlock()
+	if s == nil {
+		return
+	}
+	running := map[string]bool{}
+	for _, r := range look.Leases {
+		if r.State == protocol.LeaseRunning || r.State == protocol.LeaseStarting {
+			running[r.LeaseID] = true
+		}
+	}
+	for _, id := range s.Held() {
+		if running[string(id)] || d.lanes.Pending(LeaseLane(id)) {
+			continue
+		}
+		d.mu.Lock()
+		later := d.settled[id] > began
+		d.mu.Unlock()
+		if !later {
+			s.Released(id)
+		}
+	}
+}
+
+func (d *Dispatcher) inventoryOf(ctx context.Context, look leases.Look) protocol.Inventory {
 	reports := d.a.Facts.Enrich(ctx, slices.Clone(look.Leases))
 	d.mu.Lock()
 	seen := map[string]bool{}
 	for i := range reports {
 		id := runner.LeaseID(reports[i].LeaseID)
 		seen[reports[i].LeaseID] = true
-		if o, ok := d.outcomes[id]; ok && o.Failed {
+		o, ok := d.outcomes[id]
+		switch {
+		case ok && o.Failed:
 			reports[i].State = protocol.LeaseFailed
+			reports[i].Detail = o.Detail
+		case ok && reports[i].State == protocol.LeaseStarting && reports[i].Detail == nil &&
+			o.State == protocol.LeaseStarting:
+			// said for a container that is made and not started too (qits-4383):
+			// qits-system fails a lease it granted 10 minutes ago and quarantines
+			// the node when a report gives no reason for the wait
 			reports[i].Detail = o.Detail
 		}
 	}
@@ -662,7 +735,7 @@ func (d *Dispatcher) Inventory(ctx context.Context) (protocol.Inventory, bool) {
 	if reports == nil {
 		reports = []protocol.LeaseReport{}
 	}
-	return protocol.Inventory{Leases: reports, Volumes: volumes, Node: d.a.Facts.NodeMemory(ctx)}, true
+	return protocol.Inventory{Leases: reports, Volumes: volumes, Node: d.a.Facts.NodeMemory(ctx)}
 }
 
 func (d *Dispatcher) sendInventory(ctx context.Context, force bool) {
@@ -672,10 +745,15 @@ func (d *Dispatcher) sendInventory(ctx context.Context, force bool) {
 	if !live || d.decommissioning.Load() {
 		return
 	}
-	inv, ok := d.Inventory(ctx)
+	d.mu.Lock()
+	began := d.convergences
+	d.mu.Unlock()
+	look, ok := d.look(ctx)
 	if !ok {
 		return
 	}
+	d.releaseGone(look, began)
+	inv := d.inventoryOf(ctx, look)
 	data, err := protocol.Encode(inv)
 	if err != nil {
 		d.log.Warn("system-runner could not encode its inventory: " + err.Error())
