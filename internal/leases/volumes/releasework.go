@@ -475,7 +475,7 @@ func (w *ReleaseWork) MkdirSpec(image, workKey string, git bool) docker.HostRunS
 // RemoveSpec is the helper that removes the directory.
 func (w *ReleaseWork) RemoveSpec(image, workKey string) docker.HostRunSpec {
 	return w.helpers.Removed(image, w.helpers.Name(w.RemoverName(workKey))).
-		Volume(w.Volume() + ":" + Root).Entrypoint("/bin/sh").Args("-c", Remove, "sh", workKey).Build()
+		Volume(w.Volume()+":"+Root).Entrypoint("/bin/sh").Args("-c", Remove, "sh", workKey).Build()
 }
 
 // BindSpec is the helper whose one mount makes the bound work volume,

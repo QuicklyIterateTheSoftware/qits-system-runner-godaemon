@@ -1,0 +1,1067 @@
+package leases
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"qits.wohlben.eu/qits-integrations-golib/docker"
+	"qits.wohlben.eu/qits-system-golib/protocol"
+
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/identity"
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/containers"
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/execs"
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/names"
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/pulls"
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/slots"
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/volumes"
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/runner"
+)
+
+const (
+	// ShrinkQuickTries is how many tries of a held shrink follow each other
+	// within seconds; later ones come at the look's 15 s (qits-4348).
+	ShrinkQuickTries = 3
+	// ShrinkWarnAttempt is the attempt at a held shrink that is warned of.
+	ShrinkWarnAttempt = ShrinkQuickTries + 4
+	// ShrinkWarnAfter is how long a shrink may wait for running commands alone before that is warned of too.
+	ShrinkWarnAfter = 10 * time.Minute
+	// ShrinkRetryQuick is the pause before a quick try of a held shrink.
+	ShrinkRetryQuick = 2500 * time.Millisecond
+	// SilentMax is how long docker may leave a lease without a container
+	// unmade, or its container unstarted, while it answers that this is so (qits-4383).
+	SilentMax = 30 * time.Minute
+)
+
+// ShrinkCheck sets a container's smaller memory limit once it may (LeaseExecs, qits-4348).
+type ShrinkCheck interface {
+	Look(ctx context.Context, leaseID, container string, wanted int64, kept, clear bool) execs.Look
+	Set(leaseID string, look execs.Look, set func()) *execs.ShrinkWait
+}
+
+type appliedMemory struct {
+	generation int64
+	bytes      int64
+}
+
+type heldShrink struct {
+	since  time.Time
+	tries  int
+	faults int
+	warned bool
+}
+
+type foundContainer struct {
+	id    string
+	since time.Time
+}
+
+// Launcher brings one lease at a time to its entry. Java: LeaseLauncher.
+//
+// The Java holds the domain's converge lock around every convergence, so one
+// lease's slow docker call held every other lease up. Here a convergence holds
+// nothing but its own lease's lane: the per-lease records below are kept under
+// one short mutex, never held across a docker call.
+type Launcher struct {
+	targetID    string
+	docker      *runner.Docker
+	names       names.Names
+	volumes     *volumes.Volumes
+	containers  *containers.Containers
+	pulls       *pulls.Pulls
+	network     *Network
+	releaseWork *volumes.ReleaseWork
+	userns      *slots.UserNamespaceProfile
+	deps        Deps
+	shrink      ShrinkCheck
+	probeImage  func() string
+	now         func() time.Time
+	log         *slog.Logger
+	// quick is told a lease whose shrink was just held and is to be tried again within seconds.
+	quick func(leaseID string)
+
+	mu             sync.Mutex
+	awaitingMirror map[string]bool
+	applied        map[string]appliedMemory
+	held           map[string]heldShrink
+	retry          map[string]bool
+	silentSince    map[string]time.Time
+	unstarted      map[string][]string
+	found          map[string]foundContainer
+	replacing      map[string]bool
+}
+
+func outcome(state protocol.LeaseState, detail string, silent bool) Outcome {
+	o := Outcome{State: state, Running: state == protocol.LeaseRunning, Failed: state == protocol.LeaseFailed, Silent: silent}
+	if detail != "" {
+		o.Detail = &detail
+	}
+	return o
+}
+
+func of(state protocol.LeaseState) Outcome { return outcome(state, "", false) }
+
+func starting(detail string) Outcome { return outcome(protocol.LeaseStarting, detail, false) }
+
+func deref(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}
+
+// WorkVolumeOf is the volume a lease's /workspace is: the adopted one when it
+// takes one over, the release work volume for the preparer, else its derived
+// work volume, else "" (a type without one).
+func (l *Launcher) WorkVolumeOf(entry protocol.LeaseEntry) (string, error) {
+	if entry.Adopt != nil {
+		return deref(entry.Adopt.Volume), nil
+	}
+	policy := slots.For(entry)
+	if policy == nil {
+		return "", fmt.Errorf("unknown slot type %s", entry.SlotType)
+	}
+	if policy.Preparer() {
+		return l.releaseWork.Volume(), nil
+	}
+	if !policy.WorkVolume {
+		return "", nil
+	}
+	return l.volumes.Work(deref(entry.WorkVolume))
+}
+
+// MirrorWaited reports whether a create waited for the node mirror's git
+// since the last ask, which clears it (qits-4030).
+func (l *Launcher) MirrorWaited() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	any := len(l.awaitingMirror) > 0
+	l.awaitingMirror = map[string]bool{}
+	return any
+}
+
+// MemoryGeneration is the memory generation a lease's container has
+// limitBytes as (qits-3983): the recorded one when its memory is that limit, else nil.
+func (l *Launcher) MemoryGeneration(leaseID string, limitBytes *int64) *int64 {
+	if limitBytes == nil {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	a, ok := l.applied[leaseID]
+	if !ok || a.bytes != *limitBytes {
+		return nil
+	}
+	g := a.generation
+	return &g
+}
+
+// Retain forgets every record of the leases not in running (qits-3983).
+func (l *Launcher) Retain(running map[string]bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, m := range []map[string]bool{l.awaitingMirror, l.retry, l.replacing} {
+		for id := range m {
+			if !running[id] {
+				delete(m, id)
+			}
+		}
+	}
+	for id := range l.applied {
+		if !running[id] {
+			delete(l.applied, id)
+		}
+	}
+	for id := range l.held {
+		if !running[id] {
+			delete(l.held, id)
+		}
+	}
+	for id := range l.silentSince {
+		if !running[id] {
+			delete(l.silentSince, id)
+		}
+	}
+	for id := range l.unstarted {
+		if !running[id] {
+			delete(l.unstarted, id)
+		}
+	}
+	for id := range l.found {
+		if !running[id] {
+			delete(l.found, id)
+		}
+	}
+}
+
+// Replacing reports whether the lease's container is being replaced, so that its exit is not the lease's.
+func (l *Launcher) Replacing(leaseID string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.replacing[leaseID]
+}
+
+// HeldShrinks is the leases whose smaller memory limit waits (qits-4348).
+func (l *Launcher) HeldShrinks() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make([]string, 0, len(l.held))
+	for id := range l.held {
+		out = append(out, id)
+	}
+	return out
+}
+
+// QuickShrinks is those of HeldShrinks still tried within seconds.
+func (l *Launcher) QuickShrinks() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var out []string
+	for id, h := range l.held {
+		if h.tries <= ShrinkQuickTries {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// RetryShrink asks the lease's next convergence to try its held shrink again
+// (Java: retryShrinks' lookAgain and settle, which here run on the lease's own
+// lane, so nothing changes its container from outside it). False when no
+// shrink of it waits.
+func (l *Launcher) RetryShrink(leaseID string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if _, ok := l.held[leaseID]; !ok {
+		return false
+	}
+	l.retry[leaseID] = true
+	return true
+}
+
+func (l *Launcher) setApplied(entry protocol.LeaseEntry, bytes int64) {
+	l.mu.Lock()
+	l.applied[entry.LeaseID] = appliedMemory{generation: entry.MemoryGeneration, bytes: bytes}
+	held, wasHeld := l.held[entry.LeaseID]
+	delete(l.held, entry.LeaseID)
+	delete(l.retry, entry.LeaseID)
+	l.mu.Unlock()
+	if wasHeld {
+		l.log.Info(fmt.Sprintf("system-runner's lease %s has its memory of %s after %d s of waiting",
+			entry.LeaseID, deref(entry.Memory), int64(l.now().Sub(held.since)/time.Second)))
+	}
+}
+
+// removed forgets what was kept of a lease's container that is gone.
+func (l *Launcher) removed(leaseID string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.applied, leaseID)
+	delete(l.held, leaseID)
+	delete(l.retry, leaseID)
+	delete(l.unstarted, leaseID)
+	delete(l.found, leaseID)
+	delete(l.replacing, leaseID)
+}
+
+// Converge brings the node to the entry's desired state. Never panics: a failure is the outcome's.
+func (l *Launcher) Converge(ctx context.Context, entry protocol.LeaseEntry, images protocol.SlotImages) Outcome {
+	var o Outcome
+	if entry.Desired == protocol.DesiredEnded {
+		o = l.End(ctx, entry.LeaseID)
+	} else {
+		o = l.run(ctx, entry, images)
+	}
+	if !o.Silent {
+		l.mu.Lock()
+		delete(l.silentSince, entry.LeaseID)
+		l.mu.Unlock()
+	}
+	return o
+}
+
+func (l *Launcher) run(ctx context.Context, entry protocol.LeaseEntry, images protocol.SlotImages) Outcome {
+	leaseID := entry.LeaseID
+	policy := slots.For(entry)
+	if policy == nil {
+		return l.failed(leaseID, "unknown slot type "+string(entry.SlotType))
+	}
+	if why, refused := policy.Refusal(entry, images); refused {
+		return l.failed(leaseID, why)
+	}
+	if why, refused := slots.LegacyRefusal(entry); refused {
+		return l.failed(leaseID, why)
+	}
+	name, err := l.names.Container(leaseID)
+	if err != nil {
+		return l.failed(leaseID, err.Error())
+	}
+	workVolume, err := l.WorkVolumeOf(entry)
+	if err != nil {
+		return l.failed(leaseID, err.Error())
+	}
+	seen, there, err := l.containers.Inspect(ctx, name)
+	if err != nil {
+		if l.containers.LastSeenRunning(leaseID) {
+			// qits-4383: a failed lease is over for its owner, and its container would then be removed
+			l.log.Warn(fmt.Sprintf("system-runner takes lease %s as running, as last seen: %s", leaseID, err.Error()))
+			return outcome(protocol.LeaseRunning, "", true)
+		}
+		// docker did not say whether there is a container, let alone that the lease cannot run
+		return l.silent(leaseID, err.Error(), false)
+	}
+	// qits-3510: the spec's mount policy is in the mounts label too, only when it has one
+	shape := volumes.Shape{Type: policy.Type, Preparer: policy.Preparer(), AgentVolumes: policy.AgentVolumes(),
+		WorkVolume: policy.WorkVolume}
+	mounts := l.volumes.MountsHash(shape, workVolume, entry.Spec.MountPolicy)
+	l.mu.Lock()
+	replacing := l.replacing[leaseID]
+	l.mu.Unlock()
+	// one that is being replaced or removed goes, even when the entry is its own again
+	if there && !replacing && !seen.Goes() && deref(entry.SpecHash) == seen.SpecHash &&
+		mounts == seen.Mounts && entry.Generation == seen.Generation {
+		if seen.Status != "created" {
+			l.mu.Lock()
+			delete(l.unstarted, leaseID)
+			delete(l.found, leaseID)
+			l.mu.Unlock()
+			if seen.Running() {
+				l.resize(ctx, entry, seen, name)
+				return of(protocol.LeaseRunning)
+			}
+			if seen.Starting() {
+				return of(protocol.LeaseStarting)
+			}
+			return of(protocol.LeaseExited)
+		}
+		if o, done := l.resume(ctx, entry, policy, seen, name); done {
+			return o
+		}
+	}
+	// An external node volume is the operator's: asked after, never made. Asked
+	// before an old container goes, so a missing one never costs a lease that still runs.
+	if policy.AgentVolumes() {
+		if missing := l.volumes.Missing(ctx, l.docker); missing != "" {
+			return l.unable(leaseID, missing, !there)
+		}
+	}
+	driver := l.docker.Driver
+	deadline := l.docker.Deadline
+	if there {
+		// Another spec, or one never started: the container goes, its volume stays.
+		l.mu.Lock()
+		l.replacing[leaseID] = true
+		l.mu.Unlock()
+		if gone := l.stopAndRemove(ctx, driver, name, deadline); gone != "" {
+			// whatever docker's words: it is still there, and may run
+			return l.silent(leaseID, gone, seen.Stopped())
+		}
+		l.removed(leaseID)
+		l.log.Info(fmt.Sprintf("system-runner recreates lease %s: %s", leaseID, why(entry, seen, mounts)))
+	} else {
+		// also one whose removal docker did not confirm when it was asked to replace it
+		l.removed(leaseID)
+		if entry.Adopt != nil {
+			if why := l.takeOver(ctx, leaseID, *entry.Adopt, driver, deadline); why != "" {
+				// the retired container may still run: never given up while docker does not say
+				return l.unable(leaseID, why, false)
+			}
+		}
+	}
+	return l.create(ctx, entry, policy, name, workVolume, mounts)
+}
+
+// resume is a container of the entry's own spec that docker made and never
+// started (qits-4383). One this process made, by a call that did not answer,
+// is joined to its networks and started; any other is replaced, but only
+// after docker's deadline, as the runner before this one may just be starting it.
+func (l *Launcher) resume(ctx context.Context, entry protocol.LeaseEntry, policy *slots.Policy, seen containers.Seen,
+	name string) (Outcome, bool) {
+	leaseID := entry.LeaseID
+	l.mu.Lock()
+	_, ours := l.unstarted[leaseID]
+	l.mu.Unlock()
+	if ours {
+		if notUp := l.start(ctx, leaseID, name, policy.BuildNetwork, l.docker.Driver, l.docker.Deadline); notUp != "" {
+			return l.unable(leaseID, notUp, true), true
+		}
+		l.log.Info(fmt.Sprintf("system-runner started lease %s, whose container it had made before", leaseID))
+		// made with the memory of the entry of then
+		l.resize(ctx, entry, seen, name)
+		return of(protocol.LeaseRunning), true
+	}
+	now := l.now()
+	l.mu.Lock()
+	first, ok := l.found[leaseID]
+	if !ok || first.id != seen.ID {
+		first = foundContainer{id: seen.ID, since: now}
+		l.found[leaseID] = first
+	}
+	l.mu.Unlock()
+	if now.Before(first.since.Add(l.docker.Deadline)) {
+		return starting("its container is made and not started yet"), true
+	}
+	return Outcome{}, false
+}
+
+// resize applies the entry's memory to its running container with docker
+// update when docker reports another limit (qits-3601), swap at twice the
+// memory. A smaller limit waits while the ShrinkCheck names a reason
+// (qits-4348); a held one is tried again only when RetryShrink asked for it,
+// with the look that clears the way, and otherwise only noted. A larger limit never waits.
+func (l *Launcher) resize(ctx context.Context, entry protocol.LeaseEntry, seen containers.Seen, name string) {
+	wanted, ok := Bytes(deref(entry.Memory))
+	if !ok {
+		return
+	}
+	if seen.MemoryBytes != nil && wanted == *seen.MemoryBytes {
+		l.setApplied(entry, wanted)
+		return
+	}
+	if seen.MemoryBytes == nil || wanted < *seen.MemoryBytes {
+		l.mu.Lock()
+		_, held := l.held[entry.LeaseID]
+		retry := l.retry[entry.LeaseID]
+		delete(l.retry, entry.LeaseID)
+		_, applied := l.applied[entry.LeaseID]
+		l.mu.Unlock()
+		if l.shrink == nil {
+			l.update(ctx, entry, seen, name, wanted)
+			return
+		}
+		var look execs.Look
+		switch {
+		case held && !retry:
+			l.keeps(entry, seen)
+			return
+		case held:
+			look = l.shrink.Look(ctx, entry.LeaseID, name, wanted, true, true)
+		default:
+			look = l.shrink.Look(ctx, entry.LeaseID, name, wanted, !applied, false)
+		}
+		if waits := l.shrink.Set(entry.LeaseID, look, func() { l.update(ctx, entry, seen, name, wanted) }); waits != nil {
+			l.holdShrink(entry, seen, *waits)
+		}
+		return
+	}
+	l.mu.Lock()
+	delete(l.held, entry.LeaseID)
+	delete(l.retry, entry.LeaseID)
+	l.mu.Unlock()
+	l.update(ctx, entry, seen, name, wanted)
+}
+
+func (l *Launcher) update(ctx context.Context, entry protocol.LeaseEntry, seen containers.Seen, name string, wanted int64) {
+	argv, err := l.docker.Argv.UpdateMemory(name, wanted, wanted*2)
+	var updated runner.DockerResult
+	if err != nil {
+		updated = runner.DockerResult{ExitCode: -1, Stderr: err.Error()}
+	} else {
+		updated = l.docker.Run(ctx, argv)
+	}
+	was := "null"
+	if seen.MemoryBytes != nil {
+		was = strconv.FormatInt(*seen.MemoryBytes, 10)
+	}
+	if updated.OK() {
+		l.setApplied(entry, wanted)
+		l.log.Info(fmt.Sprintf("system-runner set lease %s's memory to %s (was %s bytes)", entry.LeaseID, deref(entry.Memory), was))
+		return
+	}
+	l.log.Warn(fmt.Sprintf("system-runner could not set lease %s's memory to %s: %s", entry.LeaseID, deref(entry.Memory),
+		names.Brief(updated.Detail())))
+}
+
+// keeps records the larger limit a held shrink keeps as the entry's generation.
+func (l *Launcher) keeps(entry protocol.LeaseEntry, seen containers.Seen) {
+	if seen.MemoryBytes == nil {
+		return
+	}
+	l.mu.Lock()
+	l.applied[entry.LeaseID] = appliedMemory{generation: entry.MemoryGeneration, bytes: *seen.MemoryBytes}
+	l.mu.Unlock()
+}
+
+// holdShrink keeps a shrink that waits, logged at its first attempt and once
+// as a warning when it goes on: at ShrinkWarnAttempt, not counting an attempt
+// that waits only for a running command, or after ShrinkWarnAfter.
+func (l *Launcher) holdShrink(entry protocol.LeaseEntry, seen containers.Seen, wait execs.ShrinkWait) {
+	l.keeps(entry, seen)
+	now := l.now()
+	l.mu.Lock()
+	before, had := l.held[entry.LeaseID]
+	since := now
+	if had {
+		since = before.since
+	}
+	faults := before.faults
+	if !wait.ByWork {
+		faults++
+	}
+	held := now.Sub(since)
+	warn := !before.warned && ((!wait.ByWork && faults >= ShrinkWarnAttempt) || held >= ShrinkWarnAfter)
+	tries := before.tries + 1
+	l.held[entry.LeaseID] = heldShrink{since: since, tries: tries, faults: faults, warned: before.warned || warn}
+	l.mu.Unlock()
+	if tries <= ShrinkQuickTries && l.quick != nil {
+		l.quick(entry.LeaseID)
+	}
+	if had && !warn {
+		return
+	}
+	has := "null"
+	if seen.MemoryBytes != nil {
+		has = strconv.FormatInt(*seen.MemoryBytes, 10)
+	}
+	msg := fmt.Sprintf("system-runner keeps lease %s's memory at %s bytes and does not set %s yet, for %d s now: %s",
+		entry.LeaseID, has, deref(entry.Memory), int64(held/time.Second), wait.Why)
+	if warn {
+		l.log.Warn(msg)
+	} else {
+		l.log.Info(msg)
+	}
+}
+
+// Bytes is docker's size format in bytes: a whole number with an optional b,
+// k, m or g, in either case. ok false for anything else. Java: LeaseLauncher.bytes.
+func Bytes(size string) (int64, bool) {
+	s := strings.ToLower(strings.TrimSpace(size))
+	if s == "" {
+		return 0, false
+	}
+	unit := int64(1)
+	switch s[len(s)-1] {
+	case 'b':
+		s = s[:len(s)-1]
+	case 'k':
+		unit, s = 1<<10, s[:len(s)-1]
+	case 'm':
+		unit, s = 1<<20, s[:len(s)-1]
+	case 'g':
+		unit, s = 1<<30, s[:len(s)-1]
+	}
+	if s == "" {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || n <= 0 || n > (1<<63-1)/unit/2 {
+		return 0, false
+	}
+	return n * unit, true
+}
+
+// why a lease's container is recreated, for the log line: the spec first, then its volumes.
+func why(entry protocol.LeaseEntry, seen containers.Seen, mounts string) string {
+	switch {
+	case deref(entry.SpecHash) != seen.SpecHash:
+		return "its spec changed"
+	case mounts != seen.Mounts:
+		return "its volumes changed"
+	case entry.Generation == seen.Generation:
+		return "its container was " + seen.Status
+	}
+	return "refreshed (generation " + strconv.FormatInt(entry.Generation, 10) + ")"
+}
+
+// present reports whether image is on this node; a reference the belt refuses is not. Java: NodeImages.present.
+func (l *Launcher) present(ctx context.Context, image string) bool {
+	argv, err := l.docker.Argv.ImageInspectFormat(image, "{{.Id}}")
+	if err != nil {
+		return false
+	}
+	return l.docker.Run(ctx, argv).OK()
+}
+
+// registryPull is a lease image's pull under the registry login, or a plain one.
+func (l *Launcher) registryPull(image string) pulls.Pull {
+	return func(ctx context.Context) string {
+		if l.deps.Registry != nil {
+			return l.deps.Registry.PullImage(ctx, image)
+		}
+		argv, err := l.docker.Argv.Pull(image)
+		if err != nil {
+			return err.Error()
+		}
+		r := l.docker.RunWithin(ctx, argv, l.docker.PullDeadline)
+		if r.OK() {
+			return ""
+		}
+		return r.Detail()
+	}
+}
+
+// awaitingImages is nil when the lease's image (and an IMAGE_BUILD lease's
+// builder image) are on the node; else STARTING while a pull runs, or the
+// failure. Never waits on a pull.
+func (l *Launcher) awaitingImages(ctx context.Context, leaseID, image string, plane bool) *Outcome {
+	lease := pulls.Status{Phase: pulls.Ready}
+	if !l.present(ctx, image) {
+		lease = l.pulls.Status(image, l.registryPull(image))
+	}
+	builder := pulls.Status{Phase: pulls.Ready}
+	if plane && !l.deps.BuildPlane.BuilderImagePresent(ctx) {
+		bp := l.deps.BuildPlane
+		builder = l.pulls.Status(bp.BuilderImage(), func(ctx context.Context) string { return bp.PullBuilderImage(ctx) })
+	}
+	var o Outcome
+	switch {
+	case lease.IsFailed():
+		o = l.notPulled(leaseID, "could not pull "+image+": "+names.Brief(lease.Detail))
+	case builder.IsFailed():
+		o = l.notPulled(leaseID, "the build plane is not up: "+names.Brief(builder.Detail))
+	case lease.IsPulling() || builder.IsPulling():
+		l.log.Debug(fmt.Sprintf("system-runner's lease %s is STARTING: its image is being pulled", leaseID))
+		detail := lease.Detail
+		if !lease.IsPulling() {
+			detail = builder.Detail
+		}
+		l.mu.Lock()
+		_, silent := l.silentSince[leaseID]
+		l.mu.Unlock()
+		// a pull tried again after docker was silent is no answer yet: SilentMax goes on
+		o = outcome(protocol.LeaseStarting, detail, silent)
+	default:
+		return nil
+	}
+	return &o
+}
+
+// notPulled is a pull that failed: at its own long deadline the lease is not tried for ever.
+func (l *Launcher) notPulled(leaseID, detail string) Outcome {
+	if strings.Contains(detail, "did not answer within") {
+		return l.failed(leaseID, detail)
+	}
+	return l.unable(leaseID, detail, true)
+}
+
+// Prefetch starts pulling a lease's image ahead of its convergence, when it
+// is not on the node and room admits it (qits-4266). Never waits.
+func (l *Launcher) Prefetch(ctx context.Context, image string, room func(string) bool) {
+	if strings.TrimSpace(image) == "" || l.present(ctx, image) {
+		return
+	}
+	if _, pulling := l.pulls.PullingSince(image); pulling || room(image) {
+		l.pulls.Prefetch(image, l.registryPull(image))
+	}
+}
+
+// Warm keeps image warm: pulled in the background when it is not on the node
+// and room admits it, nobody waiting on it. Never waits and never fails a lease.
+func (l *Launcher) Warm(ctx context.Context, image string, room func(string) bool) {
+	if l.present(ctx, image) {
+		return
+	}
+	if _, pulling := l.pulls.PullingSince(image); pulling || room(image) {
+		l.pulls.Warm(image, l.registryPull(image))
+	}
+}
+
+// bound reports whether a RELEASE lease's work volume is made bound into the release work volume.
+func (l *Launcher) bound(ctx context.Context, entry protocol.LeaseEntry) bool {
+	return entry.WorkVolume != nil && strings.HasPrefix(*entry.WorkVolume, protocol.ReleaseWorkKeyPrefix) &&
+		l.releaseWork.Binds(ctx)
+}
+
+// End stops and removes the lease's container, if there is one: the lease is
+// over. Never ENDED before docker said it is gone.
+func (l *Launcher) End(ctx context.Context, leaseID string) Outcome {
+	name, err := l.names.Container(leaseID)
+	if err != nil {
+		// No container of this runner can carry a name it cannot derive.
+		return of(protocol.LeaseEnded)
+	}
+	_, there, err := l.containers.Inspect(ctx, name)
+	if err == nil && !there {
+		l.removed(leaseID)
+		return of(protocol.LeaseEnded)
+	}
+	if err != nil {
+		// it goes whatever its state is: waiting for that would keep its memory, which nobody counts
+		l.log.Debug(fmt.Sprintf("system-runner ends lease %s without a look at it: %s", leaseID, err.Error()))
+	}
+	if gone := l.stopAndRemove(ctx, l.docker.Driver, name, l.docker.Deadline); gone != "" {
+		return l.silent(leaseID, gone, false)
+	}
+	l.removed(leaseID)
+	return of(protocol.LeaseEnded)
+}
+
+// takeOver stops and removes the retired runner's container when it is there,
+// and asks after its volume: an adopted volume is never created.
+func (l *Launcher) takeOver(ctx context.Context, leaseID string, adopt protocol.Adopt, driver docker.ContainersDriver,
+	deadline time.Duration) string {
+	container := deref(adopt.Container)
+	if container != "" {
+		exists, err := l.containers.Exists(ctx, container)
+		if err != nil {
+			return err.Error()
+		}
+		if exists {
+			if gone := l.stopAndRemove(ctx, driver, container, deadline); gone != "" {
+				return gone
+			}
+			l.log.Info(fmt.Sprintf("system-runner removed the retired runner's %s for lease %s", container, leaseID))
+		}
+	}
+	return volumes.AdoptedMissing(ctx, l.docker, deref(adopt.Volume))
+}
+
+func (l *Launcher) create(ctx context.Context, entry protocol.LeaseEntry, policy *slots.Policy, name, workVolume,
+	mounts string) Outcome {
+	leaseID := entry.LeaseID
+	driver := l.docker.Driver
+	deadline := l.docker.Deadline
+	var build *slots.Build
+	if policy.BuildNetwork {
+		if l.deps.BuildPlane == nil {
+			return l.failed(leaseID, "the build plane is not up: this runner has no build plane")
+		}
+		network, address := l.deps.BuildPlane.LeaseNetwork()
+		build = &slots.Build{Network: network, BuildkitHost: address}
+	}
+	// qits-3601: the entry's memory, when it has one, replaces the spec's; swap is docker's default for it
+	spec := *entry.Spec
+	if entry.Memory != nil {
+		limits := spec.Limits
+		limits.Memory = entry.Memory
+		limits.MemorySwap = nil
+		spec.Limits = limits
+	}
+	// qits-3959: a request lease that builds its images itself, with user namespaces of its own
+	var nested *docker.UserNamespaces
+	registries := ""
+	if policy.ImageBuilder(&spec) {
+		uid, _ := strconv.Atoi(deref(spec.User))
+		ns, err := l.userns.Get(uid)
+		if err != nil {
+			return l.failed(leaseID, "its image builder cannot be given user namespaces: "+err.Error())
+		}
+		nested = &ns
+		if l.deps.BuildPlane != nil {
+			registries = l.deps.BuildPlane.RegistryToml()
+		}
+	}
+	// qits-4030: never made while the mirror's git is on but not routed
+	var gitEnv map[string]string
+	var views []docker.VolumeView
+	if l.deps.Mirror != nil {
+		if waits := l.deps.Mirror.GitWaits(policy, entry); waits != "" {
+			l.mu.Lock()
+			first := !l.awaitingMirror[leaseID]
+			l.awaitingMirror[leaseID] = true
+			l.mu.Unlock()
+			if first {
+				l.log.Info(fmt.Sprintf("system-runner makes lease %s later: %s", leaseID, waits))
+			}
+			return starting(waits)
+		}
+		// qits-3545: decided here, never hashed, so a running lease keeps what it was created with
+		gitEnv, views = l.deps.Mirror.GitObjects(policy, entry)
+	}
+	l.mu.Lock()
+	delete(l.awaitingMirror, leaseID)
+	l.mu.Unlock()
+	m := slots.Mounts{WorkVolume: workVolume, Credential: l.volumes.Credential(), M2: l.volumes.M2(),
+		PNPM: l.volumes.Pnpm(), NodeGit: l.volumes.NodeGit()}
+	if (policy.Step || policy.Type == protocol.SlotImageBuild) && !policy.Preparer() {
+		m = m.WithWorkKey(deref(entry.WorkVolume))
+	}
+	var artifacts map[string]string
+	if l.deps.Mirror != nil {
+		artifacts = l.deps.Mirror.Artifacts(policy.NodeArtifacts)
+	}
+	var kvm *slots.KVMDevice
+	if len(spec.Requires) > 0 && l.deps.KVM != nil {
+		kvm = l.deps.KVM()
+	}
+	container, err := policy.ContainerSpec(slots.Options{Name: name, Spec: spec, Mounts: m, Build: build,
+		LeaseNetwork: l.network.Name(), NodeArtifacts: artifacts, NodeGitEnv: gitEnv, ImageBuild: entry.ImageBuild,
+		BuilderRegistries: registries, KVM: kvm})
+	if err != nil {
+		return l.failed(leaseID, "the lease spec was refused: "+err.Error())
+	}
+	// qits-3510: the request's git store read-only over its work volume
+	gitReadOnly := policy.GitReadOnly(entry)
+	bound := policy.WorkVolume && !policy.Preparer() && l.bound(ctx, entry)
+	if policy.WorkVolume && !policy.Preparer() && !bound {
+		if unsure := l.releaseWork.Unsure(); unsure != "" {
+			// a plain volume would stay plain: the preparer never sees it (qits-3956)
+			return l.silent(leaseID, unsure, true)
+		}
+	}
+	views = append([]docker.VolumeView(nil), views...)
+	if gitReadOnly {
+		if entry.Adopt != nil || !bound {
+			return l.failed(leaseID, "mount policy "+string(protocol.MountGitReadOnly)+
+				" needs the request's work volume bound into the release work volume, and this target runs no release preparer")
+		}
+		gitVolume, err := l.volumes.WorkGit(deref(entry.WorkVolume))
+		if err != nil {
+			return l.failed(leaseID, "the lease spec was refused: "+err.Error())
+		}
+		more, err := slots.GitViews(gitVolume, deref(entry.WorkVolume))
+		if err != nil {
+			return l.failed(leaseID, "the lease spec was refused: "+err.Error())
+		}
+		views = append(views, more...)
+	}
+	if notYet := l.awaitingImages(ctx, leaseID, entry.Spec.Image, build != nil); notYet != nil {
+		return *notYet
+	}
+	switch {
+	case policy.Preparer():
+		if root := l.releaseWork.EnsureRoot(ctx, driver, deadline); !root.OK {
+			return l.unable(leaseID, "docker could not create the volume "+workVolume+": "+names.Brief(root.Detail), true)
+		}
+	case policy.WorkVolume && entry.Adopt == nil && bound:
+		if why := l.releaseWork.Ensure(ctx, driver, deref(entry.WorkVolume), deadline); why != "" {
+			return l.unable(leaseID, why, true)
+		}
+		if gitReadOnly {
+			// qits-3510: <key>/git made, and its volume bound to it, before the container exists
+			if why := l.releaseWork.EnsureGit(ctx, driver, deref(entry.WorkVolume), deadline); why != "" {
+				return l.unable(leaseID, why, true)
+			}
+		}
+	case policy.WorkVolume && entry.Adopt == nil:
+		if work := l.volumes.EnsureWork(ctx, driver, deref(entry.WorkVolume), deadline); !work.OK {
+			return l.unable(leaseID, "docker could not create the volume "+workVolume+": "+names.Brief(work.Detail), true)
+		}
+	}
+	if build != nil {
+		if why := l.deps.BuildPlane.EnsureBuilder(ctx); why != "" {
+			return l.unable(leaseID, "the build plane is not up: "+names.Brief(why), true)
+		}
+	}
+	// Made sure of at every create, so one removed by hand is made again; no bridge fallback (qits-2269).
+	if why := l.network.Ensure(ctx); why != "" {
+		return l.unable(leaseID, names.Brief(why), true)
+	}
+	// A RELEASE lease (qits-3372) mounts no node volume: its work volume is all it has.
+	var nodeVolumes []string
+	if policy.AgentVolumes() {
+		nodeVolumes = append(nodeVolumes, l.volumes.Owned()...)
+	}
+	if policy.NodeGit {
+		// qits-3003: made here too, labelled, so the -v never makes it unlabelled
+		nodeVolumes = append(nodeVolumes, l.volumes.NodeGit())
+	}
+	for _, node := range nodeVolumes {
+		if made := l.volumes.EnsureNode(ctx, driver, node, deadline); !made.OK {
+			return l.unable(leaseID, "docker could not create the volume "+node+": "+names.Brief(made.Detail), true)
+		}
+	}
+	if policy.AgentVolumes() {
+		l.seedFirstRunKeys(ctx, leaseID, entry.Spec.Image, driver)
+	}
+	labels := map[string]string{
+		identity.OwnerLabel(): l.targetID,
+		identity.WorkLabel():  leaseID,
+		names.SlotTypeLabel(): string(entry.SlotType),
+		names.SpecHashLabel(): deref(entry.SpecHash),
+		names.MountsLabel():   mounts,
+	}
+	if entry.Generation > 0 {
+		// Only above 0: a lease the owner never refreshed keeps the labels it had before qits-2091.
+		labels[names.GenerationLabel()] = strconv.FormatInt(entry.Generation, 10)
+	}
+	run := container
+	if l.deps.Networking != nil {
+		applied, refusal := l.deps.Networking.ApplyNetworking(ctx, container, name)
+		if refusal != "" {
+			return l.unable(leaseID, refusal, true)
+		}
+		run = applied
+	}
+	if notUp := l.launch(ctx, leaseID, run, name, labels, policy.Lifecycle(), views, nested, build != nil, driver,
+		deadline); notUp != "" {
+		return l.unable(leaseID, notUp, true)
+	}
+	// qits-3983: created with the entry's memory, so docker holds it at that entry's generation
+	if created, ok := Bytes(deref(entry.Memory)); ok {
+		l.setApplied(entry, created)
+	}
+	network := run.Network
+	if network == "" {
+		network = "bridge"
+	}
+	extra := ""
+	if len(run.ExtraNetworks) > 0 || len(run.DNS) > 0 {
+		extra = fmt.Sprintf(" and %v, resolvers %v", run.ExtraNetworks, run.DNS)
+	}
+	l.log.Info(fmt.Sprintf("system-runner runs %s lease %s as %s on %s%s", entry.SlotType, leaseID, name, network, extra))
+	return of(protocol.LeaseRunning)
+}
+
+// launch makes the lease's container, joins it to each further network, and
+// only then starts it (qits-2270): a container started before the join runs
+// with the raw resolver list for a moment. Any failure docker answers removes
+// the container, which never started; where docker does not answer, the
+// container stays for resume (qits-4383). "" on success.
+func (l *Launcher) launch(ctx context.Context, leaseID string, run docker.ContainerSpec, name string,
+	labels map[string]string, lifecycle docker.LifecyclePolicy, views []docker.VolumeView, nested *docker.UserNamespaces,
+	plane bool, driver docker.ContainersDriver, deadline time.Duration) string {
+	ns, err := docker.NewLabelNamespace(identity.DriverNamespace())
+	if err != nil {
+		return "docker could not run " + name + ": " + err.Error()
+	}
+	create, err := l.docker.Argv.Create(ns, name, run, labels, lifecycle,
+		docker.CreateOptions{Views: views, UserNamespaces: nested})
+	if err != nil {
+		return "docker could not run " + name + ": " + err.Error()
+	}
+	l.mu.Lock()
+	l.unstarted[leaseID] = append([]string(nil), run.ExtraNetworks...)
+	l.mu.Unlock()
+	created := l.docker.RunWithin(ctx, create, deadline)
+	if !created.OK() {
+		why := "docker could not run " + name + ": " + names.Brief(created.Detail())
+		if runner.DockerUnsettled(created.Detail()) {
+			return why
+		}
+		l.mu.Lock()
+		delete(l.unstarted, leaseID)
+		l.mu.Unlock()
+		// A create that failed half way can leave the container behind.
+		l.discard(ctx, driver, name, deadline)
+		return why
+	}
+	return l.start(ctx, leaseID, name, plane, driver, deadline)
+}
+
+// start is the rest of launch for a container that is made: the joins, where one made before counts, and the start.
+func (l *Launcher) start(ctx context.Context, leaseID, name string, plane bool, driver docker.ContainersDriver,
+	deadline time.Duration) string {
+	l.mu.Lock()
+	networks := append([]string(nil), l.unstarted[leaseID]...)
+	l.mu.Unlock()
+	for _, network := range networks {
+		argv, err := l.docker.Argv.NetworkConnect(network, name)
+		var joined runner.DockerResult
+		if err != nil {
+			joined = runner.DockerResult{ExitCode: -1, Stderr: err.Error()}
+		} else {
+			joined = l.docker.RunWithin(ctx, argv, deadline)
+		}
+		if !joined.OK() && !strings.Contains(joined.Detail(), "already exists in network") {
+			return l.notStarted(ctx, leaseID, name, "docker could not run "+name+" and join it to "+network+": "+
+				names.Brief(joined.Detail()), driver, deadline)
+		}
+	}
+	if plane && l.deps.BuildPlane != nil {
+		if why := l.deps.BuildPlane.ConnectBuilder(ctx, name); why != "" {
+			return l.notStarted(ctx, leaseID, name, names.Brief(why), driver, deadline)
+		}
+	}
+	started := runner.Worded(opResult(driver.Start(ctx, name, deadline)), "start", deadline)
+	if !started.OK {
+		return l.notStarted(ctx, leaseID, name, "docker could not start "+name+": "+names.Brief(started.Detail), driver,
+			deadline)
+	}
+	l.mu.Lock()
+	delete(l.unstarted, leaseID)
+	l.mu.Unlock()
+	return ""
+}
+
+func opResult(r docker.OpResult, err error) docker.OpResult {
+	if err != nil {
+		return docker.OpResult{OK: false, Detail: err.Error()}
+	}
+	return r
+}
+
+// notStarted is why, the container removed first when it is docker's answer.
+func (l *Launcher) notStarted(ctx context.Context, leaseID, name, why string, driver docker.ContainersDriver,
+	deadline time.Duration) string {
+	if !runner.DockerUnsettled(why) {
+		l.mu.Lock()
+		delete(l.unstarted, leaseID)
+		l.mu.Unlock()
+		l.discard(ctx, driver, name, deadline)
+	}
+	return why
+}
+
+// discard removes a container that never started; one already gone counts as gone.
+func (l *Launcher) discard(ctx context.Context, driver docker.ContainersDriver, name string, deadline time.Duration) {
+	gone := remove(ctx, driver, name, deadline)
+	if !gone.OK && !names.Absent(gone.Detail) {
+		l.log.Warn(fmt.Sprintf("system-runner could not remove %s after a failed start: %s", name, gone.Detail))
+	}
+}
+
+// seedFirstRunKeys writes claude's first-run keys on the credential volume an
+// agent lease is about to mount (qits-2088), in the probe image when it is on
+// the node, else in the lease's own. A merge that fails never fails the lease.
+func (l *Launcher) seedFirstRunKeys(ctx context.Context, leaseID, leaseImage string, driver docker.ContainersDriver) {
+	if l.deps.FirstRun == nil {
+		return
+	}
+	image := leaseImage
+	if probe := l.probeImage(); strings.TrimSpace(probe) != "" && l.present(ctx, probe) {
+		image = probe
+	}
+	keys := l.deps.FirstRun.EnsureFirstRun(ctx, driver, image)
+	if !keys.OK() {
+		l.log.Warn(fmt.Sprintf("system-runner could not write claude's first-run keys before lease %s (exit %d): %s",
+			leaseID, keys.ExitCode, names.Brief(keys.Detail())))
+	}
+}
+
+// stopAndRemove is a graceful stop, then the removal; either already gone counts as gone. "" on success.
+func (l *Launcher) stopAndRemove(ctx context.Context, driver docker.ContainersDriver, name string,
+	deadline time.Duration) string {
+	stopped := opResult(driver.Stop(ctx, name, deadline))
+	if !stopped.OK && !names.Absent(stopped.Detail) {
+		l.log.Warn(fmt.Sprintf("system-runner could not stop %s before removing it: %s", name, stopped.Detail))
+	}
+	gone := remove(ctx, driver, name, deadline)
+	if !gone.OK && !names.Absent(gone.Detail) {
+		return "docker could not remove " + name + ": " + names.Brief(gone.Detail)
+	}
+	return ""
+}
+
+func remove(ctx context.Context, driver docker.ContainersDriver, name string, deadline time.Duration) docker.OpResult {
+	return runner.Worded(opResult(driver.Remove(ctx, name, deadline)), "rm", deadline)
+}
+
+// unable is silent when detail holds no answer of docker's, else failed.
+func (l *Launcher) unable(leaseID, detail string, idle bool) Outcome {
+	if runner.DockerUnsettled(detail) {
+		return l.silent(leaseID, detail, idle)
+	}
+	return l.failed(leaseID, detail)
+}
+
+// silent is docker that did not say, or did not remove what is there
+// (qits-4383): the lease waits. idle: docker answered in this very
+// convergence that the lease has no container, or one that does not run; only
+// then is it given up, after SilentMax without a convergence docker answered.
+func (l *Launcher) silent(leaseID, detail string, idle bool) Outcome {
+	if idle {
+		now := l.now()
+		l.mu.Lock()
+		since, ok := l.silentSince[leaseID]
+		if !ok {
+			since = now
+			l.silentSince[leaseID] = now
+		}
+		l.mu.Unlock()
+		if !now.Before(since.Add(SilentMax)) {
+			return l.failed(leaseID, fmt.Sprintf("docker did not start it within %d min: %s", int(SilentMax/time.Minute), detail))
+		}
+	}
+	l.log.Warn(fmt.Sprintf("system-runner tries lease %s again at the next estate: %s", leaseID, detail))
+	return outcome(protocol.LeaseStarting, "waits for docker: "+detail, true)
+}
+
+func (l *Launcher) failed(leaseID, detail string) Outcome {
+	l.log.Warn(fmt.Sprintf("system-runner could not converge lease %s: %s", leaseID, detail))
+	return outcome(protocol.LeaseFailed, detail, false)
+}
