@@ -349,3 +349,51 @@ func TestTheProtectedImagesAreTheImageScopesKeepWithTheMirrorAndTheProbe(t *test
 	eq(t, []string{"registry.example/qits-system-runner:1", mirror, probe, wsImage},
 		fx.d.ProtectedImages())
 }
+
+// The Ack's background work is single-flight: while one runs, only the newest
+// of the ones submitted meanwhile waits, and no more than one runs at a time.
+func TestTheAcksBackgroundWorkIsCoalesced(t *testing.T) {
+	fx := newFixture(t)
+	release := make(chan struct{})
+	started := make(chan struct{})
+	var mu sync.Mutex
+	var ran []int
+	running, most := 0, 0
+	job := func(i int) func(context.Context) {
+		return func(context.Context) {
+			mu.Lock()
+			running++
+			most = max(most, running)
+			ran = append(ran, i)
+			mu.Unlock()
+			if i == 0 {
+				close(started)
+				<-release
+			}
+			mu.Lock()
+			running--
+			mu.Unlock()
+		}
+	}
+	fx.d.background(job(0))
+	<-started
+	for i := 1; i <= 5; i++ {
+		fx.d.background(job(i))
+	}
+	close(release)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		mu.Lock()
+		n := len(ran)
+		mu.Unlock()
+		if n == 2 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	fx.d.Close()
+	mu.Lock()
+	defer mu.Unlock()
+	eq(t, []int{0, 5}, ran)
+	eq(t, 1, most)
+}

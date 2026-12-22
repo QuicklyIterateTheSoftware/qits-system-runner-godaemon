@@ -59,6 +59,11 @@ type Domain struct {
 	closed atomic.Bool
 	nodeQ  atomic.Bool
 
+	// the background work, single-flight: one running, at most one waiting (the newest)
+	bgMu      sync.Mutex
+	bgRunning bool
+	bgNext    func(ctx context.Context)
+
 	mu           sync.Mutex
 	ack          protocol.Ack
 	acked        bool
@@ -292,21 +297,43 @@ func (d *Domain) OnAck(_ context.Context, ack protocol.Ack) error {
 	return nil
 }
 
-// background runs fn on the area's goroutine, coalesced: while one runs, the next waits for it.
+// background runs fn on the area's goroutine, coalesced: while one runs, the
+// newest fn submitted meanwhile waits for it and the others are dropped, so
+// Acks arriving faster than the work ends start no goroutine each.
 func (d *Domain) background(fn func(ctx context.Context)) {
+	d.bgMu.Lock()
+	defer d.bgMu.Unlock()
 	if d.closed.Load() {
 		return
 	}
+	if d.bgRunning {
+		d.bgNext = fn
+		return
+	}
+	d.bgRunning = true
 	d.wg.Add(1)
 	go func() {
 		defer d.wg.Done()
-		defer func() {
-			if r := recover(); r != nil {
-				d.log.Error(fmt.Sprintf("system-runner's leases work failed: %v", r))
+		for fn != nil {
+			d.runBackground(fn)
+			d.bgMu.Lock()
+			fn, d.bgNext = d.bgNext, nil
+			if fn == nil || d.closed.Load() {
+				fn = nil
+				d.bgRunning = false
 			}
-		}()
-		fn(d.ctx)
+			d.bgMu.Unlock()
+		}
 	}()
+}
+
+func (d *Domain) runBackground(fn func(ctx context.Context)) {
+	defer func() {
+		if r := recover(); r != nil {
+			d.log.Error(fmt.Sprintf("system-runner's leases work failed: %v", r))
+		}
+	}()
+	fn(d.ctx)
 }
 
 // retireCICaches removes the removed CI slot type's caches once unused (qits-3463, qits-4010). Never forced.
@@ -595,6 +622,8 @@ func (d *Domain) Close() {
 	if d.closed.Swap(true) {
 		return
 	}
+	d.bgMu.Lock() // a background call past its closed check has added to wg
+	d.bgMu.Unlock()
 	d.cancel()
 	d.pulls.Close()
 	d.execs.Close()
