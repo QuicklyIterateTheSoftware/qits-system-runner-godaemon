@@ -1,20 +1,88 @@
-# This repository
+# qits-system-runner-godaemon
 
-> Replace this file with a description of what this component is and does.
+The **target runner** in Go: the process that runs on every target node in a
+`qits/qits-system-runner` container, holds a websocket to qits-system and
+converges the node to the estate qits-system sends (lease containers, volumes,
+the build plane, the node mirror, sign-ins, housekeeping). It replaces
+`qits-system-runner-daemon` (Java/Quarkus native) one for one: the same image
+name, the same `QITS_SYSTEM_RUNNER_*` settings, exit codes, labels, container
+and volume names, state volume and wire protocol, so an installed Java runner
+rolls over onto a Go tag like onto any other (work item qits-4294).
 
-This is a **component repository** of a qits project. It was created blank and attached to its
-project's wrapper repository as a submodule, at `components/<component>/<repository>` — the
-directory says which component it belongs to, and its name tells a reader the role it plays
-(`-service`, `-daemon`, `-frontend`, `-app`, `-cli`, `-oci`, `-javalib`/`-jslib`). The name decides
-nothing: what kind of component it is is stated in `.config/qits/repository.yml`
-(`repository: { archetype: DAEMON }`) or when it is created.
+**Status.** The toolkit half (settings, registration, bearer, session, slot
+ledger, heartbeat, health) and the domain's frame dispatch are ported. Every
+area behind the dispatcher is an interface with a stub that reports
+"not ported" (leases report FAILED with that detail, docker/exec frames answer
+FAILED, sign-ins fail). `docs/PORTING.md` is the brief for porting the areas.
 
-The wrapper is the project: a repository that is not one of its `.gitmodules` entries is not part of
-the project, and reconciling the wrapper is what puts a stray one back.
+## Layout
 
-## Files
+    cmd/qits-system-runner/     main: signal context, launcher.Main
+    internal/launcher/          health | PRINT_VERSION | DECOMMISSION helper | settings | run
+    internal/wiring/            builds the runner: one constructor per area (the seams)
+    internal/session/           registration, client.json, bearer, websocket, Hello/Ack, gate,
+                                heartbeats, backoff, invalid_client streak, slot ledger
+    internal/dispatch/          the domain: frame dispatch, per-lease lanes, inventory
+    internal/lanes/             ordered per-key work queues
+    internal/health/            the healthCheck registry, docker/session/nodeInventory checks
+    internal/settings/          every QITS_SYSTEM_RUNNER_* setting, node-volume record
+    internal/runner/            shared types every area imports (Env, Session, Docker, ...)
+    internal/{identity,exits,logging,heartbeat,statefile,buildinfo}
+    internal/{leases,housekeeping,selfupdate,edge,signin,buildplane,nodemirror,facts,otlp}
+                                one area each: interface + not-ported stub
+    docker/Dockerfile           static build, smoke probes, docker:29.8.1-cli image
+    docs/PORTING.md             Java class -> Go package map, contracts, checklists
 
-- `.config/qits/repository.yml` — this repository's qits configuration: its actions and bootstrap
-  chain. It is read in-container per workspace from your branch's checkout, so editing it is an
-  ordinary commit.
-- `.gitignore` — build output and local state, per language. Add yours as the component grows.
+## Java to Go
+
+| Java (toolkit / system-runner)                         | Go                                    |
+|--------------------------------------------------------|---------------------------------------|
+| RunnerLauncher, Main                                   | internal/launcher                     |
+| RunnerSettings, Main's settings parsers, NodeVolumeRecord, ExternalVolumes.parse | internal/settings |
+| RunnerExit                                             | internal/exits                        |
+| RunnerIdentity, SystemRunnerIdentity                   | internal/identity                     |
+| Heartbeat                                              | internal/heartbeat                    |
+| StateFile                                              | internal/statefile                    |
+| RunnerRuntime, ControlSocket, RunnerSession            | internal/session (Runtime)            |
+| Registration, ClientCredentials, Bearer, Http          | internal/session                      |
+| SlotLedger                                             | internal/session (Ledger)             |
+| HostFacts                                              | internal/session (ReadHostFacts)      |
+| RunnerDomain                                           | session.Domain                        |
+| NodeLifecycle                                          | session.Lifecycle (wiring.lifecycle)  |
+| RunnerDocker, DockerCommand                            | internal/runner (Docker)              |
+| HealthChecks, DefaultHealthChecks, NodeInventoryCheck, SessionFacts | internal/health          |
+| SystemRunnerDomain                                     | internal/dispatch                     |
+| SystemRunnerCodec, protocol records                    | qits-system-golib `protocol`          |
+| DockerArgv, ContainerProcess, ContainersDriver         | qits-integrations-golib `docker`      |
+| the area classes                                       | see docs/PORTING.md                   |
+
+## Build and test
+
+Low priority on shared hosts:
+
+    nice -n 10 go build ./... && nice -n 10 go vet ./... && nice -n 10 go test ./...
+
+The binary (static, CGO_ENABLED=0):
+
+    CGO_ENABLED=0 go build -trimpath \
+      -ldflags "-X qits.wohlben.eu/qits-system-runner-godaemon/internal/buildinfo.Version=<v>" \
+      ./cmd/qits-system-runner
+
+The image: see the header of `docker/Dockerfile`. Its build stage runs the
+Java image's two smoke probes (`QITS_SYSTEM_RUNNER_PRINT_VERSION=1` prints the
+stamped version; a bare start exits 2).
+
+## Running
+
+The install script (`qits-system-goservice internal/runner/runner-install.sh.tmpl`)
+is the contract: the docker socket, the state volume
+`qits-system-runner-state-<id8>` at `/var/lib/qits-system-runner` (holding
+`client.json`, `node-volumes.json`, `heartbeat`), `/sys/fs/cgroup` at
+`/qits/host-cgroup`, and `QITS_SYSTEM_RUNNER_{ID,SLOTS,URL,REGISTRATION_TOKEN}`
+plus tuning. `qits-system-runner health` answers the image's HEALTHCHECK from
+the heartbeat file.
+
+Exit codes: 0 orderly (retired, decommissioned, credentials revoked),
+2 misconfigured, 3 qits-system unreachable at registration, 4 capability
+version mismatch, 5 registration refused, 6 client.json or the registration
+answer unusable.

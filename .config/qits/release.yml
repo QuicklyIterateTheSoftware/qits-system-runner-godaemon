@@ -1,0 +1,23 @@
+archetype: go-service
+
+artifacts:
+  # THE RUNNER IS AN IMAGE, and only an image (qits-4294): the Go port of qits-system-runner-daemon
+  # publishes under the Java runner's name, qits/qits-system-runner, so the install script, every
+  # Upgrade's image and Dockerfile.pins keep naming the same repository, and a Java runner rolls
+  # over onto a Go tag like onto any other. docker/Dockerfile's last stage is the image.
+  - type: docker
+    name: qits/qits-system-runner
+    sbom: .sbom/sbom.json
+    build:
+      args:
+        QITS_VERSION: "${VERSION}"
+
+# No consumer pacts yet. The Java runner pacted the toolkit's REST calls (register, token, log
+# export) and the egress credential doors as its own; the Go equivalents need pact-go, which needs
+# cgo, and this repository's build containers have none. They come back with the area that ports
+# the calls (signin for the egress doors, otlp for the log export).
+contracts:
+  application: qits-system-runner
+  provider: qits-system-runner-godaemon
+  former-providers:
+    - qits-system-runner-daemon
