@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/testexec"
 	"runtime"
 	"strconv"
 	"strings"
@@ -132,7 +133,7 @@ func (h *harness) docker(path string) *runner.Docker {
 
 func writeExec(t *testing.T, path, text string) {
 	t.Helper()
-	if err := os.WriteFile(path, []byte(text), 0o700); err != nil {
+	if err := testexec.Write(path, []byte(text), 0o700); err != nil {
 		t.Fatal(err)
 	}
 }

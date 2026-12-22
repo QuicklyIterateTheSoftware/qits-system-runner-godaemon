@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/testexec"
 	"strings"
 	"sync"
 	"testing"
@@ -148,7 +149,7 @@ func fakeClaude(t *testing.T, dir, version string) string {
 	if version != "" {
 		body = "#!/bin/sh\necho '" + version + "'\n"
 	}
-	if err := os.WriteFile(filepath.Join(bin, "claude"), []byte(body), 0o755); err != nil {
+	if err := testexec.Write(filepath.Join(bin, "claude"), []byte(body), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	return bin

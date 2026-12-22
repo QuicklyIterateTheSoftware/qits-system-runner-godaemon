@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/testexec"
 	"runtime"
 	"strings"
 	"testing"
@@ -17,7 +18,7 @@ import (
 
 func stub(t *testing.T, path, text string) {
 	t.Helper()
-	if err := os.WriteFile(path, []byte(text), 0o755); err != nil {
+	if err := testexec.Write(path, []byte(text), 0o755); err != nil {
 		t.Fatal(err)
 	}
 }
