@@ -8,7 +8,6 @@ import (
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/runner"
 )
 
-const area = "nodemirror"
 
 // Stub is the not-yet-ported area: a mirror asked for is reported not ported.
 type Stub struct {
