@@ -61,9 +61,9 @@ type Lookup struct {
 	Why       string
 }
 
-func offOverlay() Lookup        { return Lookup{} }
-func miss(why string) Lookup    { return Lookup{Overlay: true, Why: why} }
-func (l Lookup) Found() bool    { return l.VIP != "" }
+func offOverlay() Lookup     { return Lookup{} }
+func miss(why string) Lookup { return Lookup{Overlay: true, Why: why} }
+func (l Lookup) Found() bool { return l.VIP != "" }
 
 // DNS is the VIP, then the upstreams: one --dns each. Empty when not found.
 func (l Lookup) DNS() []string {
@@ -418,7 +418,7 @@ func mask(bits int64) int64 {
 	return (0xFFFFFFFF << (32 - bits)) & 0xFFFFFFFF
 }
 
-func (p ipv4Net) masked() bool               { return p.addr&mask(p.bits) == p.addr }
+func (p ipv4Net) masked() bool                { return p.addr&mask(p.bits) == p.addr }
 func (p ipv4Net) contains(address int64) bool { return address&mask(p.bits) == p.addr&mask(p.bits) }
 func (p ipv4Net) overlaps(o ipv4Net) bool {
 	bits := min(p.bits, o.bits)

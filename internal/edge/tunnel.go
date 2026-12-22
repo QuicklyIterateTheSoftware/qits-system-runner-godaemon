@@ -230,4 +230,3 @@ func dnsQuery(id uint16, name string) []byte {
 	}
 	return append(out, 0, 1, 0, 1) // QTYPE A, QCLASS IN
 }
-

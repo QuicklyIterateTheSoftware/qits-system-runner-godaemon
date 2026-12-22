@@ -506,7 +506,7 @@ func ConntrackHelperArgv(a docker.Argv, runnerID, image, suffix string, ports []
 		args = append(args, strconv.Itoa(p))
 	}
 	return a.HostRun(docker.HostRunRemovedSpec(image).
-		Name(identity.MustNodeName(runnerID, ConntrackPurpose) + "-" + suffix).
+		Name(identity.MustNodeName(runnerID, ConntrackPurpose)+"-"+suffix).
 		Label(identity.OwnerLabel(), runnerID).
 		Privileged().
 		Network("host").

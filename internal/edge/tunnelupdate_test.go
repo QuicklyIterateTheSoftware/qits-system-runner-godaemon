@@ -77,7 +77,9 @@ func (f *updateFixture) Leave(context.Context) runner.DockerResult {
 	f.leaves++
 	return runner.DockerResult{ExitCode: f.leaveEx, Stdout: "left"}
 }
-func (f *updateFixture) SharedWithAnotherRunner(context.Context) (bool, bool) { return f.shared, f.known }
+func (f *updateFixture) SharedWithAnotherRunner(context.Context) (bool, bool) {
+	return f.shared, f.known
+}
 
 func (f *updateFixture) update() *TunnelUpdate {
 	u := NewTunnelUpdate(accessURL, f.dir, f, func(_ context.Context, url, bearer string, known []string) (Answer, error) {
@@ -199,7 +201,10 @@ func TestABodyWithoutAnEtagIsRefused(t *testing.T) {
 func TestAServerUrlThatDerivesNoHostSendsNoRequest(t *testing.T) {
 	f := newUpdateFixture(t, oldSha, true, 0, served(newBinary))
 	u := NewTunnelUpdate(NetworkAccessURL("https://qits.example.eu"), f.dir, f,
-		func(context.Context, string, string, []string) (Answer, error) { t.Fatal("no request"); return Answer{}, nil },
+		func(context.Context, string, string, []string) (Answer, error) {
+			t.Fatal("no request")
+			return Answer{}, nil
+		},
 		func(context.Context) (string, error) { return "the-bearer", nil }, nil)
 	u.Start()
 	check(t, !u.Scheduled(), "nothing scheduled")
@@ -227,8 +232,10 @@ func (h noFileHost) ReadTunnel(context.Context) (string, bool) {
 	*h.rounds = append(*h.rounds, "read")
 	return "", false
 }
-func (noFileHost) InstallTunnel(context.Context, string) runner.DockerResult { panic("nothing to install") }
-func (noFileHost) RestoreTunnel(context.Context) runner.DockerResult         { panic("nothing to restore") }
+func (noFileHost) InstallTunnel(context.Context, string) runner.DockerResult {
+	panic("nothing to install")
+}
+func (noFileHost) RestoreTunnel(context.Context) runner.DockerResult { panic("nothing to restore") }
 
 func TestTheFileIsRefreshedAfterEachRoundOfAJoinedNodeOnly(t *testing.T) {
 	for _, digest := range []string{oldSha, "absent"} {
