@@ -8,6 +8,7 @@ import (
 	"qits.wohlben.eu/qits-system-golib/protocol"
 
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/execs"
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/names"
 )
 
 // holdMakings takes all three makings until the returned func is called.
@@ -104,7 +105,15 @@ func TestAPreparerDockerNeverAnswersALookIntoGoesAfterUnansweredMax(t *testing.T
 	if !fx.stopped() {
 		t.Fatal("still kept after UnansweredMax")
 	}
-	if !strings.Contains(fx.logs.String(), "level=WARN msg=\"system-runner replaces lease "+l1+"'s container: docker answered no look into it for 60 min") {
+	// the desk must see which node and which container (qits-4294)
+	name, err := names.New(target).Container(l1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(fx.logs.String(), "level=WARN msg=\"system-runner of target "+target+" keeps lease "+l1+"'s old container "+name+", as docker answered no look into it for 15 min") {
+		t.Fatal(fx.logs)
+	}
+	if !strings.Contains(fx.logs.String(), "level=WARN msg=\"system-runner of target "+target+" replaces lease "+l1+"'s container "+name+": docker answered no look into it for 60 min") {
 		t.Fatal(fx.logs)
 	}
 }

@@ -806,14 +806,14 @@ func (l *Launcher) keepsPreparer(ctx context.Context, entry protocol.LeaseEntry,
 		}
 		silent := now.Sub(next.silentSince)
 		if silent >= UnansweredMax {
-			l.log.Warn(fmt.Sprintf("system-runner replaces lease %s's container: docker answered no look into it for %d min (%s)",
-				leaseID, int64(silent/time.Minute), busy.Why))
+			l.log.Warn(fmt.Sprintf("system-runner of target %s replaces lease %s's container %s: docker answered no look into it for %d min (%s)",
+				l.targetID, leaseID, name, int64(silent/time.Minute), busy.Why))
 			return gone()
 		}
 		if silent >= UnansweredWarn && !next.warned {
 			next.warned = true
-			l.log.Warn(fmt.Sprintf("system-runner keeps lease %s's old container, as docker answered no look into it for %d min; it is replaced after %d min of that",
-				leaseID, int64(silent/time.Minute), int64(UnansweredMax/time.Minute)))
+			l.log.Warn(fmt.Sprintf("system-runner of target %s keeps lease %s's old container %s, as docker answered no look into it for %d min; it is replaced after %d min of that",
+				l.targetID, leaseID, name, int64(silent/time.Minute), int64(UnansweredMax/time.Minute)))
 		}
 	}
 	keep(next)
