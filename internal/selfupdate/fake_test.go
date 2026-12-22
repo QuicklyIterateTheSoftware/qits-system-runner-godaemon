@@ -193,7 +193,11 @@ func (f *fakeDocker) matching(m map[string]map[string]string, args []string) []s
 	for name, labels := range m {
 		keep := true
 		for i, a := range args {
-			if a != "--filter" || i+1 >= len(args) || !strings.HasPrefix(args[i+1], "label=") {
+			if a != "--filter" || i+1 >= len(args) {
+				continue
+			}
+			if !strings.HasPrefix(args[i+1], "label=") {
+				keep = false // ancestor= and the like: the model knows no images
 				continue
 			}
 			kv := strings.SplitN(strings.TrimPrefix(args[i+1], "label="), "=", 2)
