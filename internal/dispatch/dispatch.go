@@ -781,21 +781,27 @@ func (d *Dispatcher) Inventory(ctx context.Context) (protocol.Inventory, bool) {
 
 // listing is a look, and the convergences counted when it began: a lease
 // whose lane worked since may be missing from it, or be there as it was before.
+// noEstate is that no estate had come when it began: the leases area judged
+// its containers without one, so an exit it read is not one the estate
+// confirmed, even when the first estate comes before the report is built
+// (qits-4294 second review, N4).
 type listing struct {
 	leases.Look
-	began uint64
+	began    uint64
+	noEstate bool
 }
 
 func (d *Dispatcher) look(ctx context.Context) (listing, bool) {
 	d.mu.Lock()
 	began := d.convergences
+	noEstate := d.estate == nil
 	d.mu.Unlock()
 	look, err := d.a.Leases.Look(ctx)
 	if err != nil {
 		d.log.Debug("system-runner could not look at its leases: " + err.Error())
 		return listing{}, false
 	}
-	return listing{Look: look, began: began}, true
+	return listing{Look: look, began: began, noEstate: noEstate}, true
 }
 
 // busy reports whether lease id's lane works now, or ended a convergence
@@ -890,7 +896,7 @@ const noEstateYet = "its container has exited; the estate is to say whether its 
 func (d *Dispatcher) inventoryOf(ctx context.Context, look listing) protocol.Inventory {
 	reports := d.a.Facts.Enrich(ctx, slices.Clone(look.Leases))
 	d.mu.Lock()
-	noEstate := d.estate == nil
+	noEstate := look.noEstate
 	seen := map[string]bool{}
 	for i := range reports {
 		id := runner.LeaseID(reports[i].LeaseID)
@@ -924,6 +930,11 @@ func (d *Dispatcher) inventoryOf(ctx context.Context, look listing) protocol.Inv
 			r.State, r.Detail = protocol.LeaseFailed, o.Detail
 		case entry.Desired == protocol.DesiredRunning:
 			r.State, r.Detail = protocol.LeaseStarting, d.startingWhy(id, look.began, noContainer)
+		case converged && o.State == protocol.LeaseEnded:
+			// qits-4294 second review, N3: its end was converged, and an
+			// ENDED entry makes nothing; converged again (every estate
+			// converges every listed lease) it is still over
+			r.State = protocol.LeaseEnded
 		case d.busy(id, look.began):
 			// qits-4383: ended while its container is made, which this look
 			// may have missed; ENDED would give its memory and volume away
