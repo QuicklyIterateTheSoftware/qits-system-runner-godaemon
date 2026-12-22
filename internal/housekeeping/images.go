@@ -8,7 +8,6 @@ import (
 	"regexp"
 	"strings"
 
-
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/identity"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/runner"
 )

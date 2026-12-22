@@ -111,7 +111,6 @@ func (o *OwnResources) Reconcile(ctx context.Context, keep []string) int {
 			o.log.Warn(fmt.Sprintf("%s ignored a line docker ps answered: %s", identity.LogName, id))
 			continue
 		}
-		o.lastWords(ctx, id, "")
 		if gone := o.docker.Run(ctx, argv); gone.OK() {
 			removed++
 		} else {
