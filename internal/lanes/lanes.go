@@ -228,6 +228,19 @@ func (l *Lanes) Busy() int {
 	return l.busy
 }
 
+// Idle reports whether no lane whose key counts has queued or running work:
+// the others may be busy all the time (qits-4294 second review, N2).
+func (l *Lanes) Idle(counts func(key string) bool) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for k := range l.lanes {
+		if counts(k) {
+			return false
+		}
+	}
+	return true
+}
+
 // Pending reports whether key has queued or running work.
 func (l *Lanes) Pending(key string) bool {
 	l.mu.Lock()

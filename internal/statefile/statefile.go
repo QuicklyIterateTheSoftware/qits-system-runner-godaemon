@@ -41,23 +41,35 @@ func (f File) Remove() error {
 	return nil
 }
 
-// WriteAtomic writes data to path through path+".tmp" and a rename, with perm.
-// It creates the parent directory.
+// WriteAtomic writes data to path through a temporary file of its own in the
+// same directory and a rename, with perm. It creates the parent directory. The
+// temporary name is unique per write: during a hand-over the old and the new
+// runner write the same state for a moment, and a shared path+".tmp" let one
+// rename the other's file away between its write and its chmod.
 func WriteAtomic(path string, data []byte, perm os.FileMode) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, perm); err != nil {
+	f, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
+	if err != nil {
 		return err
 	}
-	if err := os.Chmod(tmp, perm); err != nil {
+	tmp := f.Name()
+	_, werr := f.Write(data)
+	cerr := f.Close()
+	if werr == nil {
+		werr = cerr
+	}
+	if werr == nil {
+		werr = os.Chmod(tmp, perm)
+	}
+	if werr == nil {
+		werr = os.Rename(tmp, path)
+	}
+	if werr != nil {
 		_ = os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
+		return werr
 	}
 	return nil
 }

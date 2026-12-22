@@ -408,6 +408,9 @@ func TestAPullThatLostDockerIsTriedAgainForHalfAnHour(t *testing.T) {
 	if o.State != protocol.LeaseStarting || !strings.HasPrefix(detail(o), "pulling ") || o.Failed {
 		t.Fatalf("%+v %s", o, detail(o))
 	}
+	// the second pull is at docker, hanging there, while the half hour runs out;
+	// ending the hang lets it answer (the fake releases a call already waiting)
+	await(t, "the second pull reached docker", func() bool { return len(fx.fake.CallsOf("pull")) == 2 })
 	fx.clock.add(11 * time.Minute)
 	fx.fake.Hang("pull+"+fakedocker.Safe(wsNext), 0)
 	await(t, "the second pull ended", func() bool { _, p := fx.d.pulls.PullingSince(wsNext); return !p })

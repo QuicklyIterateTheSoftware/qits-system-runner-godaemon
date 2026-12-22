@@ -149,7 +149,7 @@ func NewWith(env runner.Env, deps Deps, seams Seams) (*Domain, error) {
 		deps: deps, shrink: d.execs, probeImage: d.probeImage, now: env.Clock, log: log, quick: d.quickRetry,
 		awaitingMirror: map[string]bool{}, applied: map[string]appliedMemory{}, held: map[string]heldShrink{},
 		retry: map[string]bool{}, silentSince: map[string]time.Time{}, unstarted: map[string][]string{},
-		found: map[string]foundContainer{}, replacing: map[string]bool{}, kept: map[string]keptPreparer{},
+		found: map[string]foundContainer{}, replacing: map[string]string{}, kept: map[string]keptPreparer{},
 		waitsSince: map[string]time.Time{}}
 	d.launcher.heldKey = d.holdsWorkKey
 	d.launcher.turns = NewTurns(Makings, func(ids ...string) {
@@ -795,7 +795,7 @@ func (d *Domain) Look(ctx context.Context) (Look, error) {
 		switch {
 		case seen.Running():
 			state = protocol.LeaseRunning
-		case seen.Starting() || d.launcher.Replacing(seen.LeaseID) || d.replaced(e, seen):
+		case seen.Starting() || d.launcher.Replacing(seen.LeaseID, seen.ID) || d.replaced(e, seen):
 			state = protocol.LeaseStarting
 		}
 		var digest, detail *string
