@@ -16,6 +16,12 @@ Java sources: `components/qits-system/qits-system-runner-daemon/system-runner/sr
 (the toolkit's). The Java README.md and AGENTS.md of both are the behavioural
 specification; read the sections on your classes fully.
 
+**Port from Java main, not from the checkout under `components/`.** The
+foundation was ported from qits-system-runner-daemon `fb7405e`; the fixes Java
+main took since (qits-4383, qits-4386, qits-4390, qits-4724, qits-4727) are
+listed per area in "Changes since fb7405e" at the end of this file. Every area
+must carry them.
+
 ## Ground rules
 
 - **Libraries first.** Every frame is a `qits-system-golib/protocol` value;
@@ -42,7 +48,19 @@ specification; read the sections on your classes fully.
   `logging.Secret(v)` where a value must be carried in an attribute, and
   `logging.RedactValues(text, secrets...)` on docker stderr that may echo one.
 - **Never panic.** A stub or a failed docker call is an error or an outcome,
-  not a crash. The lanes recover panics, but a panic still loses the job.
+  not a crash. The lanes recover panics (and log them at ERROR with the lane,
+  the value and the stack), but a panic still loses the job.
+- **A docker that does not answer fails no lease** (qits-4383). Tell docker's
+  silence from its answers with `runner.DockerSilent(detail)` (no answer:
+  a deadline, docker not reachable) and `runner.DockerUnsettled(detail)`
+  (silent, or busy/overloaded: the call is made again); wrap a driver
+  `docker.OpResult` with `runner.Worded(result, "<call>", deadline)` so a
+  deadline that passed has words. Java: `DockerSilence`.
+- **Slow docker calls are logged for you** (qits-4386): `runner.SlowDockerCalls`
+  watches the runner's child processes and logs `system-runner's docker <verb>
+  took N s` for every docker call over 5 s, verb only. A long-lived call that
+  is not slow work (an exec watcher) must be excluded: see the leases section
+  of "Changes since fb7405e".
 - **Settings** are parsed already (`env.Settings`, `env.Runner`): the area
   only reads them. Defaults and refusals live in `internal/settings`.
 - **Stub contract until ported**: a not-ported operation returns
@@ -61,6 +79,16 @@ specification; read the sections on your classes fully.
     type TeardownItem struct { Kind TeardownKind; Name string }   // CONTAINER | VOLUME | NETWORK
     type SuccessorNetworking struct { DNS, Networks []string; None bool }
     func NotPorted(area, what string) error  // errors.Is(err, runner.ErrNotPorted)
+
+Added since the first brief (source-compatible; qits-4383/4386/4390):
+
+    leases.Outcome.Silent bool                 // docker did not say: the dispatcher keeps the slot, the look decides
+    runner.DockerSilent / DockerUnsettled / Worded   // DockerSilence
+    runner.SlowDockerCalls, runner.DockerVerb, SlowDockerCall (5 s), SlowDockerEvery (1 s)
+    lanes.WithLogger(log)                      // lanes.New(ctx, opts...)
+    settings.Cgroup.Pressure("cpu"|"io"|"memory")    // CgroupSettings.pressure
+    dispatch.NetworkLeaver { LeaveNetwork(ctx) }     // optional, on the Edge value
+    wiring.ExecWatchers { Watches(pid int) bool }    // optional, on the Leases value
 
 `Env.Kick(ids...)` asks the dispatcher to converge those leases again from the
 newest estate (all when none), each on its own lane; call it when something a
@@ -117,7 +145,8 @@ Rules every area must keep:
    and is not ordered before a lease's Converge.
 5. **ctx ends** at process exit or decommission: return promptly.
 6. **Decommission**: `Dispatcher.OnDecommission` calls `SignIns.StopAll`,
-   closes every lane, then `Leases.StopAll`. Docker/exec frames after it are
+   closes every lane, then `Leases.StopAll`, and last (deferred, so also after
+   a failure) `LeaveNetwork` when the edge implements `dispatch.NetworkLeaver`. Docker/exec frames after it are
    REFUSED by the dispatcher.
 
 The test `TestEachLeaseConvergesIndependently` (`internal/dispatch`) pins rules
@@ -126,11 +155,22 @@ The test `TestEachLeaseConvergesIndependently` (`internal/dispatch`) pins rules
 ### The inventory (`report` lane)
 
 `Leases.Look()` lists the lease containers and work volumes; an error means
-"send none now". The dispatcher then: `Facts.Enrich(reports)`; a lease whose
-last Outcome `Failed` is reported FAILED with its Detail; an estate entry with
+"send none now". The dispatcher first releases the slot of every held lease
+that Look reports neither RUNNING nor STARTING (Java `look`: one that exited by
+itself, or that the reconcile removed), unless its lease lane has work or
+ended a convergence after the look began. So Look must report a container
+docker did not answer an inspect of as RUNNING or STARTING as last known
+(qits-4383), never leave it out. Then: `Facts.Enrich(reports)`; a lease whose
+last Outcome `Failed` is reported FAILED with its Detail; a listed container
+Look reports STARTING without a Detail gets the outcome's Detail while that is
+STARTING (qits-4383: a wait always says why); an estate entry with
 no container is FAILED (failed outcome), STARTING (desired RUNNING, with the
 outcome's Detail while STARTING) or ENDED; sorted by leaseId; `Node:
-Facts.NodeMemory()`. Sent only while live and only when it changed, unless
+Facts.NodeMemory()`.
+
+After `Converge`/`Remove` the dispatcher calls `Session.Taken` when the
+outcome is `Running` and not held, and `Session.Released` when it is not
+`Running`, not `Silent` and held (qits-4383: "else the look decides"). Sent only while live and only when it changed, unless
 forced (after the Ack, after a purge). So `Look` reports what docker says
 (state RUNNING/STARTING/EXITED, exitCode, specHash from the label, digest,
 resolvers, memory limit/generation); failures and pulls come from Outcomes.
@@ -152,7 +192,7 @@ resolvers, memory limit/generation); failures and pulls come from Outcomes.
 | first Ack of the process      | `SelfUpdate.RemovePredecessors`, then `Housekeeping.Start`                 |
 | `upgrade` (SELF_UPDATE=true)  | ledger drains, `SelfUpdate.Upgrade(u)` (sha256 "" already nil)             |
 | `retire` SUPERSEDED           | `SelfUpdate.Retire(r)`: true -> `SelfUpdate.Leave`, exit 0                |
-| `retire` DELETED, close 1008 `RUNNER_DELETED` | `Dispatcher.OnDecommission`, `SelfUpdate.Halt`/`Housekeeping.Stop`, `SelfUpdate.Decommission(Dispatcher.Teardown())`, exit 0 |
+| `retire` DELETED, close 1008 `RUNNER_DELETED` | `Dispatcher.OnDecommission` (ends with `Edge.(dispatch.NetworkLeaver).LeaveNetwork`, qits-4390, whatever came before), `SelfUpdate.Halt`/`Housekeeping.Stop`, `SelfUpdate.Decommission(Dispatcher.Teardown())`, exit 0 |
 | invalid_client streak         | `Halt`, `SelfUpdate.Leave`, exit 0, nothing removed                       |
 
 `Dispatcher.Teardown()` order (Java): `BuildPlane.Teardown()`,
@@ -367,3 +407,251 @@ Need another? Add a parameter to your own constructor in wiring and say so.
 ## Build and test
 
     nice -n 10 go build ./... && nice -n 10 go vet ./... && nice -n 10 go test ./...
+
+## Changes since fb7405e
+
+The foundation and the first brief were made from qits-system-runner-daemon
+`fb7405e`. Java main has since taken the commits below; read each with
+`git -C /tmp/claude-1000/s/864562428862/scratchpad/java-runner show <sha>`.
+The foundation's part is done (listed first); each area's part is the area's
+to port, with the Java tests named.
+
+| Commit | Ticket | Subject |
+|---|---|---|
+| `cb3d718` | qits-4383 | one container docker does not answer for holds no report up, and leftovers are removed safely |
+| `e449e42` | qits-4383 | a docker that does not answer fails no lease |
+| `0b271de` | qits-4383 | an exit is only a container that ran, and an overloaded docker fails no lease |
+| `4188eaa` | qits-4386 | a node mirror check that timed out is unknown, and its container blocks no later one |
+| `c0f4c07` | qits-4386 | report cpu and disk pressure, and log docker calls over 5 s |
+| `ee5fc49` | qits-4390 | a deleted target's runner takes its node off the private network |
+| `66a2748` | qits-4724 | a request's volume held before the node's first preparer is bound |
+| `7e3f0ba` | qits-4724 | a runner that does not know its own image yet makes no plain volume |
+| `9ae2c66` | qits-4727 | a command that ends during the look at its state is told by its exit code |
+| `08547f6` | qits-4727 | an exit file without a number is no success, and a pid file is there in full or not at all |
+
+### Done in the foundation
+
+- `DockerSilence` (`e449e42`, `0b271de`) -> `internal/runner/silence.go`:
+  `DockerSilent` (= `in`), `DockerUnsettled` (= `unsettled`), `Worded`. Test:
+  `DockerSilenceTest` -> `silence_test.go`.
+- `SlowDockerCalls` (`c0f4c07`, `e449e42`) -> `internal/runner/slowcalls.go`,
+  started by `wiring.Runner.Run`. It watches `/proc/self/task/*/children`
+  (else a `/proc/*/stat` scan) once a second. Test: `SlowDockerCallsTest` ->
+  `slowcalls_test.go` (seams in place of a fake docker script).
+- `CgroupSettings.pressure` (`c0f4c07`) -> `settings.Cgroup.Pressure`.
+- `SystemRunnerDomain` (`e449e42`, `cb3d718`): an outcome that is `Silent`
+  releases no slot; the look releases a held lease Look does not report
+  RUNNING/STARTING; a listed STARTING container carries the outcome's reason.
+  Tests in `internal/dispatch/dispatch_test.go`
+  (`TestASilentConvergenceKeepsTheSlotUntilDockerListsTheLeaseGone`,
+  `TestAHeldLeaseThatExitedIsReleasedByTheLook`,
+  `TestAStartingContainerIsReportedWithTheReasonItWaits`).
+- `SystemRunnerDomain.onDecommission` (`ee5fc49`): `nodeTunnelUpdate.leave()`
+  in a `finally` -> `dispatch.NetworkLeaver`, deferred in `OnDecommission`.
+  Test: `TestADecommissionTakesTheNodeOffThePrivateNetworkLast`.
+- `lanes`: a recovered panic is logged at ERROR (lane key, value, stack).
+
+### leases — changes since fb7405e
+
+**LeaseContainers** (`cb3d718`, `0b271de`): the listing is `docker ps -a`
+with `{{.ID}}|{{.State}}|{{.Label "<work label>"}}`, then one inspect per
+container under `inspectDeadline = min(10 s, docker deadline)`. A container
+whose inspect times out is never left out (qits-system takes an ending lease
+missing from a report as ended): it is reported as last read without its
+memory limit (`Reading.EARLIER`), as `running` if `ps` says so by now, or,
+never read, as `ps` lists it (`running`, else `created`; `Reading.NEVER`).
+After 3 unanswered inspects in one listing the rest are not asked; the
+unanswered ones are asked last next time. A refused inspect (not "not found")
+still fails the whole listing. `starting()` is now "not running and not
+`exited`" (`created`, `removing`, `dead` may never have run); new `goes()`
+(`removing`|`dead`) and `stopped()`. New `of(leaseId)` and `outsideLeases()`
+(for housekeeping, below). Look must: report an unanswered container RUNNING
+or STARTING, without memory limit or resolvers; never mark a `NEVER` one
+`resolversStale`; adopted volumes' `exists` under the inspect deadline.
+
+**The inventory's per-container part, which is Look's in Go** (`e449e42`,
+`0b271de`): an exited container that `LeaseLauncher.replacing(id)` is
+STARTING; a finished IMAGE_BUILD (exited 0) is EXITED with its digest only
+once docker gave its log (`docker logs --tail 20` under the inspect deadline):
+until then RUNNING, and FAILED with `the image build ended, but docker did not
+give its digest within 30 min` after `SILENT_MAX` (30 min) without one; a
+build whose `imageBuild.push` is false ends without a digest. After the first
+log docker does not give, no other is asked for in this look, and those are
+asked last in the next (`undigested`, ordered).
+
+**LeaseLauncher** (`cb3d718`, `e449e42`, `0b271de`): FAILED only when docker
+answered that the lease cannot run, or the runner refuses it. Where docker is
+silent or busy (`runner.DockerUnsettled`) the outcome is RUNNING as last seen
+(`LeaseContainers.lastSeenRunning`), else STARTING with `waits for docker:
+<why>`, and `Silent: true`. `SILENT_MAX` (30 min) ends the wait, only for a
+lease docker answered has no container or one that does not run and is to be
+started or replaced. A container made by a call that timed out is joined to
+its networks and started (`resume`), not made again; a `created` one another
+process made is replaced, only after docker's deadline. A replaced container
+whose removal docker did not confirm is removed again each pass and the lease
+says why it waits; `replacing(leaseId)` for Look. A running container docker
+cannot remove never fails its lease. A pull that lost docker is tried again
+within the 30 min. A container started late gets the memory granted
+meanwhile. An ended lease's container is stopped and removed even when docker
+does not answer an inspect of it; never ENDED before docker said it is gone.
+Wrap driver start/rm with `runner.Worded`.
+
+**LeaseExecs** (`c0f4c07`, `9ae2c66`, `08547f6`): `watches(pid)` -> implement
+`Watches(pid int) bool` on the `Leases` value (`wiring.ExecWatchers`), true
+for a watcher's `docker exec` process, so the slow-call log skips it. The
+STATES script: a process that is gone is looked at for its `exit` once more
+before FAILED (`ended()` helper); an `exit` whose first field is not a number
+is no exit code (not a success); `pid` is written to `pid.tmp` and moved into
+place; a gone process with `cancelled` is CANCELLED. Tests: the new cases in
+`LeaseExecsTest`.
+
+**ReleaseWork** (`cb3d718`, `e449e42`, `0b271de`, `66a2748`, `7e3f0ba`):
+`unsure()`: when docker cannot say whether the release work volume is there
+(anything but "no such volume"), no request volume is made now (HoldWorkVolumes
+skips `RELEASE_WORK_KEY_PREFIX` keys with a WARN `system-runner makes the work
+volume <v> later: <why>`; Converge waits silently). `bindsHeld()` (qits-4724):
+every request volume the estate holds is made bound, also before the node's
+first preparer; while the runner does not know its own image, none is made
+(`docker did not say yet which image system-runner runs from`). Its helpers
+run the mirror helper image (selfImage unless a suite names one). Purge
+(`purgeOver`): a purge helper is named `<node name of purpose-remove>-<workKey>`
+and found by its mount and args; a running one is waited for (`the helper <id>
+still purges the release work directory <key>`, unsettled words), a stopped
+one removed, a half-removed directory removed again before `ensure` makes it.
+Tests: the new `ReleaseWorkTest` cases.
+
+**TargetVolumes** (`cb3d718`, `e449e42`): `exists(name, deadline)`;
+`ensureWork`/`ensureNode` wrapped with `Worded(..., "volume create", ...)`.
+
+**EstateReconcileTest**, the new cases to port (leases and dispatcher
+together, with the fake docker): `aContainerDockerDoesNotAnswerForNeitherHoldsTheReportUpNorIsTakenForGone`,
+`aContainerNeverReadIsReportedAsDockerListsIt`,
+`aRestartWhileDockerAnswersNothingFailsNoRunningLease`,
+`aContainerDockerListsAsRunningIsNotFailedBecauseItWasLastReadAsCreated`,
+`aSilentVolumeInspectLeavesARunningLeaseAlone`,
+`aSilentRemovalOfAReplacedContainerIsNeitherAFailureNorTheLeasesExit`,
+`aContainerMadeAfterTheDeadlineIsStartedAndNotMadeAgain`,
+`aLeaseDockerDoesNotMakeForHalfAnHourFails`,
+`aContainerAnotherRunnerMadeAndNeverStartedIsMadeAgain`,
+`aFinishedImageBuildIsNotReportedBeforeDockerGaveItsDigest`,
+`aNeverStartedContainerWhoseRemovalIsSlowIsNotReportedAsExited`,
+`aDeadContainerIsNoFinishedBuildAndFailsTheLeaseOnlyAfterHalfAnHour`,
+`aStartAnOverloadedDockerGaveUpOnIsTriedAgain`,
+`aRunningContainerDockerCannotRemoveIsNeverFailed`,
+`aPullThatLostDockerIsTriedAgainForHalfAnHour`,
+`aBuildWhoseLogDockerDoesNotGiveHoldsUpNoOtherAndFailsAfterHalfAnHour`,
+`aPushWithoutADigestIsNoBuiltImageButABuildThatPushesNothingEnds`,
+`aContainerStartedLateHasTheMemoryGrantedMeanwhile`,
+`aRequestsVolumeIsNotMadePlainWhileDockerDoesNotSay`,
+`aRequestHeldBeforeTheNodesFirstPreparerIsReachedByIt`,
+`aLeaseNetworkDockerCannotSayAboutKeepsTheLeaseWaitingWithDockersWords`;
+plus `LeaseContainersTest`'s and `ReleaseWorkTest`'s new cases.
+
+### housekeeping — changes since fb7405e
+
+**Reconcile replaces OwnResources.reconcile** (`cb3d718`; Java
+`SystemRunnerDomain.removeOutside`/`removeStrays`/`remove`). `Reconcile(ctx,
+listed)` must: for every lease container whose lease is not listed, grouped
+by lease, skip the lease when docker did not answer an inspect of any of its
+containers (wait for the next estate); else stop each running one first
+(graceful, so `rm -f` is no SIGKILL; "not found" is fine), then remove every
+container of that lease (`ps -a` by the work label `=<lease>`). Every removal
+logs the container's last output first (`logs --tail 200`, 16 KiB, under the
+docker deadline) in `system-runner removed container <id>, <why>; its last
+output was:\n...`, since the removal destroys the only copy; a failed
+removal that is not "not found" is a WARN. Then the strays: the runner's own
+containers (owner label) that carry no work label are removed only once seen
+for `max(10 min, 2 x docker deadline)` (`STRAY_AFTER`), remembered by id
+across estates, so a helper at work is left alone. A listing docker does not
+answer removes nothing this time (`system-runner removes no other leftover
+this time: ...`). Test: `EstateReconcileTest.aContainerOfTheRunnersThatBelongsToNoLeaseIsRemovedOnlyAfterAWhile`
+and the removal parts of `aContainerDockerDoesNotAnswerForNeitherHoldsTheReportUpNorIsTakenForGone`.
+
+**Purge** (`cb3d718`, `e449e42`): the release work directory's purge goes
+through ReleaseWork (leases); its helper has a name of its own and the
+directory is not made again before the purge is over (see leases). Where the
+Go purge calls into the release work, use the leases area's function for it
+rather than a second copy.
+
+**Helper containers** (qits-4386, `4188eaa`): a helper made under a `-<n>`
+name after a timeout carries the owner label, so the stray sweep above
+removes what is left of it; housekeeping must not remove one younger than
+`STRAY_AFTER`.
+
+### edge — changes since fb7405e
+
+**NodeTunnelUpdate.leave** (`ee5fc49`, qits-4390): implement
+`LeaveNetwork(ctx)` on the Edge value (`dispatch.NetworkLeaver`); the
+dispatcher calls it last in `OnDecommission`. It stops the update rounds and
+waits up to 60 s (`LEAVE_WAIT`) for one under way (both use the helper's one
+name), then asks whether another target's runner is on the node (`docker ps`
+filtered by the process label, format `{{.Label "<process label>"}}`, any value
+other than this runner's id); unknown (docker failed) or yes -> WARN and leave
+the tunnel running. Else the helper in mode `leave` runs `systemctl disable
+--now qits-node-tunnel` (script: `leave` is also an `absent` exit 0; exit 12
+`could not disable`), INFO `system-runner took its node off the private
+network: <stdout>`, or WARN with the manual command. Never panics. Only a
+DELETED target leaves: a revoked credential does not. Tests: the new
+`NodeTunnelUpdateTest` cases and `EstateReconcileTest.aDecommissionReachesTheNodesTunnel`.
+
+**NodeTunnelUpdate** (`e449e42`, `0b271de`): a helper that holds the fixed
+name and cannot be swapping (it does not run, or its mode only reads) is a
+leftover and is removed first (`leftover`, by `<state>|<args JSON>`), by its
+id, and by force only when it is a read; one that runs and changes the host
+is never removed. More of docker's words are no answer (`runner.DockerUnsettled`).
+
+**NodeTunnelFile** (`e449e42`): a restore whose helper docker did not run
+(exit not in 10, 11, 21) is tried again first thing in the next round, unless
+the tunnel's DNS answers by then; the ERROR says `it tries again in the next
+round`. Test: `NodeTunnelFileTest`'s new cases.
+
+**PlatformDns** (`e449e42`, `0b271de`): a `network inspect qits-private` that
+fails with anything but `not found|no such network` (case-insensitive) counts
+as the overlay (the lease waits with docker's words); only "not found" means
+the node has none. Test: `PlatformDnsTest`'s new case.
+
+### nodemirror — changes since fb7405e
+
+**NodeMirrorPlane** (`4188eaa`, `e449e42`, `0b271de`, qits-4386/4383): a
+probe docker did not run (timeout or `runner.DockerSilent`) says nothing
+about the mirror: when the mirror's container was healthy and reached before
+for this build at this gateway, it is taken as reached, else asked again;
+the check reports unknown, never unhealthy, and the routing stays. A refused
+probe is not taken as reached after a timeout. Helpers (routing writer,
+probe) run under their fixed name, or `<base>-<n>` while a container under
+that name may be left by a call that timed out or by an earlier process; such
+a `-<n>` one carries the owner label. Left helpers are removed after the
+routing (`removeLeftHelpers`, a few looks, never waited for), and a file a
+left writer may have written over is written again at the next look. A
+second write of the same routing content withdraws nothing; a write is
+skipped when this process already wrote exactly that and nothing may have
+written over it. Tests: the new `NodeMirrorPlaneTest` cases.
+
+### facts — changes since fb7405e
+
+**MemorySampler / CgroupMemory / NodeMemory** (`c0f4c07`, `e449e42`,
+qits-4386): beside the load the node reports `cpuPressureSomeAvg10` (PSI
+`cpu`, `some avg10`) and `ioPressureFullAvg60` (PSI `io`, `full avg60`): the
+node's own cgroup's `cpu.pressure`/`io.pressure` under the host cgroup root,
+else `settings.Cgroup.Pressure("cpu"|"io")`. Each rounded to one decimal and
+moved only by 5 points or more (`PRESSURE_STEP`, as `coarseLoad` with another
+step); null where the kernel has no PSI, and both count in "all null -> no
+node facts". `CgroupMemory.pressure(file, line, window)` generalises
+`pressureFullAvg300`, matching the first field exactly; every read value goes
+through `measure` (negative, NaN, infinite -> null), the load too. Tests: the
+new `MemorySamplerTest` cases (pressure parse incl. `NaN`/`Infinity`/`-1.0`).
+**Blocked on qits-system-golib**: `protocol.NodeMemory` (v0.20261222.125305)
+has no `CPUPressureSomeAvg10`/`IOPressureFullAvg60` and its codec writes no
+such keys; the Java protocol appended both last (`SystemRunnerCodec`,
+golden frame `inventory-memory-facts.json`). Until golib carries them, read
+and step them but they cannot reach the wire.
+
+### buildplane — changes since fb7405e
+
+**BuildPlane** (`cb3d718`): the builder's stamp inspect, which the inventory
+waits for, runs under `min(10 s, docker deadline)` (`inspectDeadline`).
+
+### signin — changes since fb7405e
+
+None in the area. Sign-in `docker run -i` calls are excluded from the slow-call
+log by `runner.DockerVerb` already.
