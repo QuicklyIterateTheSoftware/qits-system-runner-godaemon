@@ -760,6 +760,31 @@ func (d *Dispatcher) releaseGone(look leases.Look, began uint64) {
 			s.Released(id)
 		}
 	}
+	d.pruneSettled(s, began)
+}
+
+// pruneSettled forgets the settled mark of every lease that ended: neither
+// held, listed nor known, with no lane work, whose last convergence ended
+// before this look began. The guard above reads the mark only for a held
+// lease, a lease becomes held only by a convergence, which writes a mark later
+// than any look already running, and a mark later than began is kept; so no
+// look that needs a mark loses it.
+func (d *Dispatcher) pruneSettled(s runner.Session, began uint64) {
+	held := map[runner.LeaseID]bool{}
+	for _, id := range s.Held() {
+		held[id] = true
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for id, at := range d.settled {
+		if at > began || held[id] || d.known[id] {
+			continue
+		}
+		if _, listed := d.entries[id]; listed || d.lanes.Pending(LeaseLane(id)) {
+			continue
+		}
+		delete(d.settled, id)
+	}
 }
 
 func (d *Dispatcher) inventoryOf(ctx context.Context, look leases.Look) protocol.Inventory {

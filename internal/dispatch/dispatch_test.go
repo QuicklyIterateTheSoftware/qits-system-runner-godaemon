@@ -519,3 +519,86 @@ func TestADecommissionTakesTheNodeOffThePrivateNetworkLast(t *testing.T) {
 		t.Fatal(l.calls)
 	}
 }
+
+// The settled mark of a lease that ended goes with the next look; that of a
+// lease still listed stays, for the look's race guard.
+func TestTheSettledMarkOfADroppedLeaseIsForgotten(t *testing.T) {
+	l := &slowLeases{releaseA: make(chan struct{})}
+	d, s := newDispatcher(t, l)
+	ctx := context.Background()
+	d.OnSessionStart(ctx, s, nil)
+	d.OnAck(ctx, protocol.Ack{CapabilityVersion: 1, Slots: 4}, s)
+	d.OnFrame(ctx, protocol.Estate{Leases: []protocol.LeaseEntry{entry("lease-a", nil), entry("lease-b", nil)}}, s)
+	waitFor(t, "both held", func() bool { return len(s.Held()) == 2 })
+	d.OnFrame(ctx, protocol.Estate{Leases: []protocol.LeaseEntry{entry("lease-b", nil)}}, s)
+	waitFor(t, "A removed", func() bool { _, ok := l.seen("remove", "lease-a"); return ok })
+	settled := func(id runner.LeaseID) bool {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		_, ok := d.settled[id]
+		return ok
+	}
+	waitFor(t, "A's mark forgotten", func() bool {
+		d.Report(false)
+		<-d.lanes.Barrier([]string{laneReport})
+		return !settled("lease-a")
+	})
+	if !settled("lease-b") {
+		t.Fatal("a listed lease's mark went")
+	}
+}
+
+// gatedLook is scriptedLeases whose Look, once gated, reads docker, signals
+// that it began and waits to be let go before it answers what it read.
+type gatedLook struct {
+	*scriptedLeases
+	gate   chan struct{}
+	inLook chan struct{}
+}
+
+func (l *gatedLook) Look(ctx context.Context) (leases.Look, error) {
+	look, err := l.scriptedLeases.Look(ctx)
+	l.mu.Lock()
+	gate := l.gate
+	l.mu.Unlock()
+	if gate != nil {
+		l.inLook <- struct{}{}
+		<-gate
+	}
+	return look, err
+}
+
+// The race guard the settled marks are kept for, and pruned around: a look
+// that began before a lease's convergence ended does not release that lease's
+// slot, though the look saw it not running.
+func TestALookThatBeganBeforeAConvergenceDoesNotReleaseItsSlot(t *testing.T) {
+	l := &gatedLook{scriptedLeases: &scriptedLeases{}, inLook: make(chan struct{}, 1)}
+	l.set(leases.Outcome{State: protocol.LeaseRunning, Running: true},
+		protocol.LeaseReport{LeaseID: "lease-a", State: protocol.LeaseRunning})
+	d, s := newDispatcher(t, l)
+	ctx := context.Background()
+	d.OnSessionStart(ctx, s, nil)
+	d.OnAck(ctx, protocol.Ack{CapabilityVersion: 1, Slots: 4}, s)
+	d.OnFrame(ctx, protocol.Estate{Leases: []protocol.LeaseEntry{entry("lease-a", nil)}}, s)
+	waitFor(t, "lease A held", func() bool { return slices.Contains(s.Held(), "lease-a") })
+	<-d.lanes.Barrier([]string{laneReport, LeaseLane("lease-a")})
+
+	gate := make(chan struct{})
+	l.mu.Lock()
+	l.gate = gate
+	l.reports = nil // the look sees no container: the convergence is replacing it
+	l.mu.Unlock()
+	d.Report(true)
+	<-l.inLook
+	d.Kick("lease-a")
+	<-d.lanes.Barrier([]string{LeaseLane("lease-a")})
+	l.mu.Lock()
+	l.gate = nil
+	l.reports = []protocol.LeaseReport{{LeaseID: "lease-a", State: protocol.LeaseRunning}}
+	l.mu.Unlock()
+	close(gate)
+	<-d.lanes.Barrier([]string{laneReport})
+	if !slices.Contains(s.Held(), "lease-a") {
+		t.Fatal("a look older than the convergence released its slot")
+	}
+}
