@@ -4,6 +4,6 @@ go 1.27.0
 
 require (
 	github.com/coder/websocket v1.8.16
-	qits.wohlben.eu/qits-integrations-golib v0.20261222.131132
-	qits.wohlben.eu/qits-system-golib v0.20261222.135616
+	qits.wohlben.eu/qits-integrations-golib v0.20261222.153858
+	qits.wohlben.eu/qits-system-golib v0.20261222.162605
 )
