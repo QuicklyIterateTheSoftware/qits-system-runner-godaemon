@@ -28,6 +28,11 @@ type Outcome struct {
 	Failed bool
 	// Detail is the failure, or the pull it waits on while STARTING.
 	Detail *string
+	// Silent is "docker did not say" (qits-4383, runner.DockerUnsettled): the
+	// state is not docker's answer, so the dispatcher does not release a held
+	// slot for it; the next inventory decides from what docker lists. Java:
+	// LeaseLauncher.Outcome.silent.
+	Silent bool
 }
 
 // Look is the lease containers and work volumes docker lists now: one report
