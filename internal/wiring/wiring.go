@@ -53,7 +53,7 @@ func newBuildPlane(env runner.Env) buildplane.BuildPlane { return buildplane.New
 
 func newNodeMirror(env runner.Env) nodemirror.NodeMirror { return nodemirror.NewStub(env) }
 
-func newEdge(env runner.Env) edge.Edge { return edge.NewStub(env) }
+func newEdge(env runner.Env) edge.Edge { return edge.New(env, edge.Options{}) }
 
 func newSignIns(env runner.Env) signin.SignIns { return signin.NewStub(env) }
 
@@ -243,3 +243,11 @@ func (l lifecycle) Decommission(ctx context.Context, teardown []runner.TeardownI
 
 // The leases area answers the purges' questions; a change that breaks it fails the build.
 var _ housekeeping.WorkVolumes = (*leases.Domain)(nil)
+
+// What the leases pick out of the other areas through leases.DepsOf; a change
+// that breaks one fails the build instead of silently dropping the dependency.
+var (
+	_ leases.Resolvers  = (*edge.Area)(nil)
+	_ leases.Networking = (*edge.Area)(nil)
+	_ leases.Registry   = (*selfupdate.RegistryLogin)(nil)
+)
