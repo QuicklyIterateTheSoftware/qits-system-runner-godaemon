@@ -1,0 +1,739 @@
+// Package dispatch is the target runner's domain: the frame dispatch of the
+// Java SystemRunnerDomain over the area interfaces, with each lease converged
+// independently.
+//
+// CONCURRENCY. Every piece of work runs on a lane (internal/lanes):
+//
+//	lease/<id>        one lease's convergence and removal, in order, coalesced
+//	                  to the newest estate entry: Leases.Converge / Leases.Remove
+//	exec/<id>         one lease's exec frames, in arrival order: Leases.Exec
+//	node/converge     Ack handling and each estate's node-level part, in order
+//	node/work-volumes Leases.HoldWorkVolumes, coalesced
+//	node/purge        Housekeeping.Purge, after the estate's leases converged
+//	node/warm         Leases.Warm
+//	node/mirror       NodeMirror.Converge, coalesced
+//	node/buildplane   BuildPlane.OnAck, coalesced
+//	report            the inventory, coalesced
+//	usage             the usage frame
+//	health            healthCheck answers, in order
+//	signin            signIn, signInCode, signInCancel, in order
+//	docker/<request>  one docker frame each: concurrent
+//
+// So a slow docker call for lease A (a 47 s volume create inside Converge)
+// holds only lease/A: lease B's memory change, B's execs, the inventory and
+// any teardown run meanwhile; and two changes to A never overtake each other.
+package dispatch
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"log/slog"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"qits.wohlben.eu/qits-system-golib/protocol"
+
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/buildplane"
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/edge"
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/facts"
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/health"
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/housekeeping"
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/identity"
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/lanes"
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases"
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/nodemirror"
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/runner"
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/session"
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/signin"
+)
+
+// Timing is the domain's clocks. Java: SystemRunnerDomain.Timing.
+type Timing struct {
+	// LookEvery is the inventory's period (15 s).
+	LookEvery time.Duration
+	// UsageEvery is the usage frame's period (5 s); 0 is off.
+	UsageEvery time.Duration
+}
+
+// DefaultTiming is the Java's.
+func DefaultTiming() Timing { return Timing{LookEvery: 15 * time.Second, UsageEvery: 5 * time.Second} }
+
+// Areas is every area the dispatcher calls.
+type Areas struct {
+	Leases       leases.Leases
+	Housekeeping housekeeping.Housekeeping
+	BuildPlane   buildplane.BuildPlane
+	NodeMirror   nodemirror.NodeMirror
+	Edge         edge.Edge
+	SignIns      signin.SignIns
+	Facts        facts.Facts
+}
+
+// Lane keys.
+const (
+	laneConverge    = "node/converge"
+	laneWorkVolumes = "node/work-volumes"
+	lanePurge       = "node/purge"
+	laneWarm        = "node/warm"
+	laneMirror      = "node/mirror"
+	laneBuildPlane  = "node/buildplane"
+	laneReport      = "report"
+	laneUsage       = "usage"
+	laneHealth      = "health"
+	laneSignIn      = "signin"
+)
+
+// LeaseLane is lease id's convergence lane.
+func LeaseLane(id runner.LeaseID) string { return "lease/" + string(id) }
+
+// ExecLane is lease id's exec lane.
+func ExecLane(id runner.LeaseID) string { return "exec/" + string(id) }
+
+// Dispatcher implements session.Domain.
+type Dispatcher struct {
+	env    runner.Env
+	a      Areas
+	timing Timing
+	log    *slog.Logger
+	lanes  *lanes.Lanes
+	health *health.Checks
+
+	mu                sync.Mutex
+	sess              runner.Session
+	ack               protocol.Ack
+	acked             bool
+	live              bool
+	connectedSince    *time.Time
+	estate            *protocol.Estate
+	estateSeq         uint64
+	estateThisSession bool
+	entries           map[runner.LeaseID]protocol.LeaseEntry
+	outcomes          map[runner.LeaseID]leases.Outcome
+	known             map[runner.LeaseID]bool
+	lastInventory     []byte
+	engineID          *string
+	engineHost        *string
+	ticking           bool
+	factsStarted      bool
+
+	decommissioning atomic.Bool
+	closing         atomic.Bool
+	stopTicks       chan struct{}
+	stopOnce        sync.Once
+}
+
+var _ session.Domain = (*Dispatcher)(nil)
+
+// New is the dispatcher over areas. env.Kick and env.Report should be wired to
+// the dispatcher's own Kick and Report (wiring does this).
+func New(ctx context.Context, env runner.Env, a Areas, timing Timing) *Dispatcher {
+	d := &Dispatcher{
+		env: env, a: a, timing: timing, log: env.Logger("dispatch"),
+		lanes:     lanes.New(ctx),
+		entries:   map[runner.LeaseID]protocol.LeaseEntry{},
+		outcomes:  map[runner.LeaseID]leases.Outcome{},
+		known:     map[runner.LeaseID]bool{},
+		stopTicks: make(chan struct{}),
+	}
+	deadline := env.Settings.DockerTimeout * 3
+	if deadline <= 0 {
+		deadline = 6 * time.Minute
+	}
+	d.health = health.New(deadline)
+	return d
+}
+
+// RegisterHealthChecks registers the checks in the Java's order: docker,
+// nodeInventory, login, session, buildkit, network, resolvers, nodeMirror.
+func (d *Dispatcher) RegisterHealthChecks() error {
+	var checks []runner.HealthCheck
+	checks = append(checks, health.Docker(d.env.Docker),
+		health.NodeInventory(d.env.Docker, d.env.Settings.RunnerID, d.env.Version))
+	checks = append(checks, d.a.SignIns.Checks()...)
+	checks = append(checks, health.Session(d.sessionFacts))
+	checks = append(checks, d.a.BuildPlane.Checks()...)
+	checks = append(checks, d.a.Edge.Checks()...)
+	checks = append(checks, d.a.NodeMirror.Checks()...)
+	return d.health.Register(checks...)
+}
+
+// HealthCheckNames is the registered checks, in order.
+func (d *Dispatcher) HealthCheckNames() []string { return d.health.Names() }
+
+func (d *Dispatcher) sessionFacts() health.SessionFacts {
+	d.mu.Lock()
+	s, since, live := d.sess, d.connectedSince, d.live
+	d.mu.Unlock()
+	f := health.SessionFacts{Connected: live && s != nil && s.Connected(), ConnectedSince: since, Slots: d.env.Settings.Slots}
+	if s != nil {
+		f.Held = runner.IDs(s.Held())
+	}
+	if f.Held == nil {
+		f.Held = []string{}
+	}
+	return f
+}
+
+func (d *Dispatcher) session() runner.Session {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.sess != nil {
+		return d.sess
+	}
+	return d.env.Session
+}
+
+// --- session.Domain ----------------------------------------------------------------------------
+
+// Capabilities is the Hello's capabilities. Java: SystemRunnerDomain.capabilities.
+func (d *Dispatcher) Capabilities(ctx context.Context, host session.HostFacts) protocol.Capabilities {
+	d.mu.Lock()
+	read := d.engineID == nil
+	d.mu.Unlock()
+	if read {
+		d.readEngine(ctx)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	credential := d.env.Runner.Volumes.Credential
+	if credential == "" {
+		credential = identity.MustNodeName(d.env.Settings.RunnerID, "dot-claude")
+	}
+	return protocol.Capabilities{
+		Docker: host.Docker, Arch: protocol.Ptr(host.Arch), OS: protocol.Ptr(host.OS),
+		Slots: d.env.Settings.Slots, EngineID: d.engineID, Hostname: d.engineHost,
+		CredentialVolume: &credential, Buildkit: true, ReleaseIsolation: true, KVM: d.a.Facts.KVM(),
+	}
+}
+
+func (d *Dispatcher) readEngine(ctx context.Context) {
+	if d.env.Docker == nil {
+		return
+	}
+	r := d.env.Docker.Run(ctx, d.env.Docker.Argv.Info("{{.ID}}|{{.Name}}|{{.CgroupDriver}}"))
+	if !r.OK() {
+		d.log.Warn("system-runner could not read the docker engine's id: " + r.Detail())
+		return
+	}
+	f := strings.Split(strings.TrimSpace(r.Stdout), "|")
+	field := func(i int) string {
+		if i < len(f) {
+			return strings.TrimSpace(f[i])
+		}
+		return ""
+	}
+	if len(f) > 2 {
+		d.a.Facts.CgroupDriver(field(2))
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if id := field(0); id != "" {
+		d.engineID = &id
+	}
+	if name := field(1); name != "" {
+		d.engineHost = &name
+	}
+}
+
+// OnSessionStart counts the running lease containers as held. The keep set is
+// the estate, which comes after the Ack, so nothing is removed here.
+func (d *Dispatcher) OnSessionStart(ctx context.Context, s runner.Session, _ []string) {
+	d.mu.Lock()
+	d.sess = s
+	d.live = false
+	d.estateThisSession = false
+	d.mu.Unlock()
+	d.holdRunning(ctx, s, nil)
+}
+
+func (d *Dispatcher) holdRunning(ctx context.Context, s runner.Session, only []string) {
+	running, err := d.a.Leases.Running(ctx)
+	if err != nil {
+		d.log.Warn("system-runner could not list its leases: " + err.Error())
+		return
+	}
+	held := s.Held()
+	for _, id := range running {
+		d.mu.Lock()
+		d.known[id] = true
+		d.mu.Unlock()
+		if !slices.Contains(held, id) && (only == nil || slices.Contains(only, string(id))) {
+			s.Taken(id)
+		}
+	}
+}
+
+// OnAck plans, starts the node's planes and the ticks, and re-converges when an
+// estate already came this session. The slow parts run on their lanes.
+func (d *Dispatcher) OnAck(ctx context.Context, ack protocol.Ack, s runner.Session) {
+	now := d.env.Clock()
+	d.mu.Lock()
+	d.sess = s
+	d.ack = ack
+	d.acked = true
+	if !d.live || d.connectedSince == nil {
+		d.connectedSince = &now
+	}
+	d.live = true
+	again := d.estateThisSession
+	startFacts := !d.factsStarted
+	d.factsStarted = true
+	d.mu.Unlock()
+	if startFacts {
+		d.a.Facts.Start(ctx)
+	}
+	d.lanes.Submit(laneConverge, func(ctx context.Context) {
+		if err := d.a.Leases.OnAck(ctx, ack); err != nil {
+			d.log.Warn("system-runner could not take the Ack: " + err.Error())
+		}
+	})
+	d.lanes.Coalesce(laneMirror, "converge", func(ctx context.Context) { d.a.NodeMirror.Converge(ctx, ack) })
+	d.lanes.Coalesce(laneBuildPlane, "ack", func(ctx context.Context) { d.a.BuildPlane.OnAck(ctx, ack) })
+	d.a.SignIns.OnAck(ctx, ack)
+	d.a.SignIns.ScheduleProbe(0)
+	d.a.Edge.Start(ctx)
+	d.Report(true)
+	d.startTicks()
+	if again {
+		d.Kick()
+	}
+}
+
+// OnDropped re-holds the dropped leases still running: the estate, not the
+// reconnect, decides what goes. Java: onDropped -> holdRunning(only).
+func (d *Dispatcher) OnDropped(ctx context.Context, ids []string, s runner.Session) {
+	d.holdRunning(ctx, s, ids)
+}
+
+// OnSessionLost marks the domain not live; the next inventory is sent whole.
+func (d *Dispatcher) OnSessionLost() {
+	d.mu.Lock()
+	d.live = false
+	d.lastInventory = nil
+	d.mu.Unlock()
+}
+
+// OnFrame dispatches one domain frame onto its lane and returns at once.
+func (d *Dispatcher) OnFrame(ctx context.Context, f protocol.Frame, s runner.Session) {
+	switch m := f.(type) {
+	case protocol.Estate:
+		d.onEstate(m)
+	case protocol.ProbeLogin:
+		d.a.SignIns.ScheduleProbe(0)
+	case protocol.HealthCheck:
+		d.lanes.Submit(laneHealth, func(ctx context.Context) {
+			_ = d.session().Send(ctx, health.Answer(m.RequestID, d.health.Run(ctx)))
+		})
+	case protocol.SignIn:
+		d.lanes.Submit(laneSignIn, func(ctx context.Context) { d.a.SignIns.SignIn(ctx, m) })
+	case protocol.SignInCode:
+		d.lanes.Submit(laneSignIn, func(ctx context.Context) { d.a.SignIns.Code(ctx, m) })
+	case protocol.SignInCancel:
+		d.lanes.Submit(laneSignIn, func(ctx context.Context) { d.a.SignIns.Cancel(ctx, m) })
+	case protocol.Docker:
+		d.onDocker(ctx, m, s)
+	case protocol.Exec:
+		d.onExec(ctx, m, s)
+	default:
+		d.log.Debug("system-runner ignored a " + f.FrameType())
+	}
+}
+
+const (
+	refusedDecommissioning = "the target is being decommissioned"
+	failedStopping         = "the runner is stopping"
+)
+
+func (d *Dispatcher) onDocker(ctx context.Context, r protocol.Docker, s runner.Session) {
+	answer := func(status protocol.DockerStatus, msg string) {
+		_ = s.Send(ctx, protocol.DockerResult{RequestID: r.RequestID, Status: status, Stderr: &msg})
+	}
+	if d.decommissioning.Load() {
+		answer(protocol.StatusRefused, refusedDecommissioning)
+		return
+	}
+	if !d.lanes.Submit("docker/"+r.RequestID, func(ctx context.Context) {
+		if d.closing.Load() {
+			answer(protocol.StatusFailed, failedStopping)
+			return
+		}
+		_ = s.Send(ctx, d.a.Housekeeping.Docker(ctx, r))
+	}) {
+		answer(protocol.StatusFailed, failedStopping)
+	}
+}
+
+func (d *Dispatcher) onExec(ctx context.Context, r protocol.Exec, s runner.Session) {
+	answer := func(status protocol.DockerStatus, msg string) {
+		_ = s.Send(ctx, protocol.ExecResult{RequestID: r.RequestID, Status: status, Detail: &msg})
+	}
+	if d.decommissioning.Load() {
+		answer(protocol.StatusRefused, refusedDecommissioning)
+		return
+	}
+	id := runner.LeaseID(r.LeaseID)
+	if !d.lanes.Submit(ExecLane(id), func(ctx context.Context) {
+		if d.closing.Load() {
+			answer(protocol.StatusFailed, failedStopping)
+			return
+		}
+		_ = s.Send(ctx, d.a.Leases.Exec(ctx, r))
+		if r.Op == protocol.ExecCancel {
+			d.Kick(id) // a cancelled command may let a held memory shrink go on
+		}
+	}) {
+		answer(protocol.StatusFailed, failedStopping)
+	}
+}
+
+// Quiescent reports no work queued or running on any lane.
+func (d *Dispatcher) Quiescent() bool { return d.lanes.Busy() == 0 }
+
+// OnDecommission stops every lane and the running lease containers.
+func (d *Dispatcher) OnDecommission(ctx context.Context, _ runner.Session) {
+	d.decommissioning.Store(true)
+	d.mu.Lock()
+	d.live = false
+	d.mu.Unlock()
+	d.a.SignIns.StopAll(refusedDecommissioning)
+	d.stop()
+	d.a.Leases.StopAll(ctx)
+}
+
+// Close stops the dispatcher's lanes and ticks (process exit).
+func (d *Dispatcher) Close(ctx context.Context) {
+	d.closing.Store(true)
+	d.stop()
+	d.lanes.Wait(ctx)
+	d.a.Leases.Close()
+	d.a.SignIns.Stop()
+	d.a.BuildPlane.Stop()
+	d.a.NodeMirror.Stop()
+	d.a.Edge.Stop()
+	d.a.Facts.Stop()
+}
+
+func (d *Dispatcher) stop() {
+	d.stopOnce.Do(func() { close(d.stopTicks) })
+	d.lanes.Close()
+}
+
+// Teardown is the named objects in the Java's order: the build plane, the
+// sign-in containers, the mirror's containers, the lease network, then the
+// mirror's volumes.
+func (d *Dispatcher) Teardown() []runner.TeardownItem {
+	var out, volumes []runner.TeardownItem
+	out = append(out, d.a.BuildPlane.Teardown()...)
+	out = append(out, d.a.SignIns.Teardown()...)
+	for _, item := range d.a.NodeMirror.Teardown() {
+		if item.Kind == runner.TeardownVolume {
+			volumes = append(volumes, item)
+		} else {
+			out = append(out, item)
+		}
+	}
+	out = append(out, d.a.Leases.Teardown()...)
+	return append(out, volumes...)
+}
+
+// SuccessorNetworking is the edge area's.
+func (d *Dispatcher) SuccessorNetworking(ctx context.Context) runner.SuccessorNetworking {
+	return d.a.Edge.SuccessorNetworking(ctx)
+}
+
+// --- the estate ---------------------------------------------------------------------------------
+
+func (d *Dispatcher) onEstate(e protocol.Estate) {
+	d.mu.Lock()
+	d.estateSeq++
+	seq := d.estateSeq
+	d.estate = &e
+	d.estateThisSession = true
+	listed := map[runner.LeaseID]bool{}
+	for _, entry := range e.Leases {
+		id := runner.LeaseID(entry.LeaseID)
+		listed[id] = true
+		d.entries[id] = entry
+		d.known[id] = true
+	}
+	var gone []runner.LeaseID
+	for id := range d.entries {
+		if !listed[id] {
+			delete(d.entries, id)
+		}
+	}
+	for id := range d.known {
+		if !listed[id] {
+			gone = append(gone, id)
+		}
+	}
+	d.mu.Unlock()
+	if d.decommissioning.Load() {
+		return
+	}
+	sort.Slice(gone, func(i, j int) bool { return gone[i] < gone[j] })
+	// The node part first, in order with the Ack's; then every lease on its own lane.
+	d.lanes.Coalesce(laneConverge, "estate", func(ctx context.Context) { d.convergeEstate(ctx, seq, gone) })
+}
+
+func (d *Dispatcher) newest(seq uint64) (protocol.Estate, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.estate == nil || seq != d.estateSeq {
+		return protocol.Estate{}, false
+	}
+	return *d.estate, true
+}
+
+func (d *Dispatcher) convergeEstate(ctx context.Context, seq uint64, gone []runner.LeaseID) {
+	e, ok := d.newest(seq)
+	if !ok {
+		// A newer estate came after this one was queued; its own job is behind this one.
+		d.log.Debug("system-runner skipped an estate: a newer one came while it waited")
+		return
+	}
+	d.log.Info(fmt.Sprintf("system-runner's estate: %d lease(s), %d purge(s)", len(e.Leases), len(e.Purges)))
+	d.Report(false)
+	if err := d.a.Leases.Estate(ctx, e); err != nil {
+		d.log.Warn("system-runner could not prepare the estate: " + err.Error())
+	}
+	listed := make([]runner.LeaseID, 0, len(e.Leases))
+	for _, entry := range e.Leases {
+		listed = append(listed, runner.LeaseID(entry.LeaseID))
+	}
+	if err := d.a.Housekeeping.Reconcile(ctx, listed); err != nil {
+		d.log.Debug("system-runner could not reconcile its own resources: " + err.Error())
+	}
+	d.lanes.Coalesce(laneWorkVolumes, "hold", func(ctx context.Context) {
+		if err := d.a.Leases.HoldWorkVolumes(ctx, e); err != nil {
+			d.log.Warn("system-runner could not hold the work volumes: " + err.Error())
+		}
+	})
+	keys := []string{laneWorkVolumes}
+	for _, id := range gone {
+		d.kickOne(id)
+		keys = append(keys, LeaseLane(id))
+	}
+	for _, id := range listed {
+		d.kickOne(id)
+		keys = append(keys, LeaseLane(id))
+	}
+	d.a.Housekeeping.HostCleanup(ctx, e.HostCleanup)
+	if len(e.WarmImages) > 0 {
+		images := slices.Clone(e.WarmImages)
+		d.lanes.Coalesce(laneWarm, "warm", func(ctx context.Context) { d.a.Leases.Warm(ctx, images) })
+	}
+	// The purge waits for exactly this estate's leases, on a lane of its own:
+	// a volume goes only once the lease that used it was torn down.
+	barrier := d.lanes.Barrier(keys)
+	go func() {
+		select {
+		case <-barrier:
+		case <-ctx.Done():
+			return
+		}
+		if _, still := d.newest(seq); !still {
+			return
+		}
+		d.lanes.Coalesce(lanePurge, "purge", func(ctx context.Context) {
+			if err := d.a.Housekeeping.Purge(ctx, e); err != nil {
+				d.log.Warn("system-runner could not purge: " + err.Error())
+			}
+			d.Report(true)
+		})
+	}()
+}
+
+// Kick converges ids again from the newest estate, each on its own lane; no
+// ids is every lease of the newest estate. Never blocks.
+func (d *Dispatcher) Kick(ids ...runner.LeaseID) {
+	if len(ids) == 0 {
+		d.mu.Lock()
+		for id := range d.entries {
+			ids = append(ids, id)
+		}
+		d.mu.Unlock()
+	}
+	for _, id := range ids {
+		d.kickOne(id)
+	}
+}
+
+func (d *Dispatcher) kickOne(id runner.LeaseID) {
+	if d.decommissioning.Load() || d.closing.Load() {
+		return
+	}
+	d.lanes.Coalesce(LeaseLane(id), "converge", func(ctx context.Context) { d.convergeLease(ctx, id) })
+}
+
+// convergeLease runs on lease/<id>: the newest entry, or the removal when the
+// newest estate no longer lists it.
+func (d *Dispatcher) convergeLease(ctx context.Context, id runner.LeaseID) {
+	d.mu.Lock()
+	entry, listed := d.entries[id]
+	images := d.ack.SlotImages
+	d.mu.Unlock()
+	var outcome leases.Outcome
+	if listed {
+		outcome = d.a.Leases.Converge(ctx, entry, images)
+	} else {
+		outcome = d.a.Leases.Remove(ctx, id)
+	}
+	d.mu.Lock()
+	if listed {
+		d.outcomes[id] = outcome
+	} else {
+		delete(d.outcomes, id)
+		delete(d.known, id)
+	}
+	s := d.sess
+	d.mu.Unlock()
+	if s != nil {
+		held := slices.Contains(s.Held(), id)
+		if outcome.Running && !held {
+			s.Taken(id)
+		} else if !outcome.Running && held {
+			s.Released(id)
+		}
+	}
+	d.Report(false)
+}
+
+// --- the inventory ------------------------------------------------------------------------------
+
+// Report sends the inventory soon on its own lane, forced or only on change.
+func (d *Dispatcher) Report(force bool) {
+	slot := "look"
+	if force {
+		slot = "look-forced"
+	}
+	d.lanes.Coalesce(laneReport, slot, func(ctx context.Context) { d.sendInventory(ctx, force) })
+}
+
+// Inventory assembles the inventory now; false when it must not be sent (the
+// listing failed). Java: SystemRunnerDomain.sendInventory.
+func (d *Dispatcher) Inventory(ctx context.Context) (protocol.Inventory, bool) {
+	look, err := d.a.Leases.Look(ctx)
+	if err != nil {
+		d.log.Debug("system-runner could not look at its leases: " + err.Error())
+		return protocol.Inventory{}, false
+	}
+	reports := d.a.Facts.Enrich(ctx, slices.Clone(look.Leases))
+	d.mu.Lock()
+	seen := map[string]bool{}
+	for i := range reports {
+		id := runner.LeaseID(reports[i].LeaseID)
+		seen[reports[i].LeaseID] = true
+		if o, ok := d.outcomes[id]; ok && o.Failed {
+			reports[i].State = protocol.LeaseFailed
+			reports[i].Detail = o.Detail
+		}
+	}
+	for id, entry := range d.entries {
+		if seen[string(id)] {
+			continue
+		}
+		o, converged := d.outcomes[id]
+		r := protocol.LeaseReport{LeaseID: string(id), SpecHash: entry.SpecHash}
+		switch {
+		case converged && o.Failed:
+			r.State, r.Detail = protocol.LeaseFailed, o.Detail
+		case entry.Desired == protocol.DesiredRunning:
+			r.State = protocol.LeaseStarting
+			if converged && o.State == protocol.LeaseStarting {
+				r.Detail = o.Detail
+			}
+		default:
+			r.State = protocol.LeaseEnded
+		}
+		reports = append(reports, r)
+	}
+	d.mu.Unlock()
+	sort.Slice(reports, func(i, j int) bool { return reports[i].LeaseID < reports[j].LeaseID })
+	volumes := look.Volumes
+	if volumes == nil {
+		volumes = []string{}
+	}
+	if reports == nil {
+		reports = []protocol.LeaseReport{}
+	}
+	return protocol.Inventory{Leases: reports, Volumes: volumes, Node: d.a.Facts.NodeMemory(ctx)}, true
+}
+
+func (d *Dispatcher) sendInventory(ctx context.Context, force bool) {
+	d.mu.Lock()
+	live := d.live
+	d.mu.Unlock()
+	if !live || d.decommissioning.Load() {
+		return
+	}
+	inv, ok := d.Inventory(ctx)
+	if !ok {
+		return
+	}
+	data, err := protocol.Encode(inv)
+	if err != nil {
+		d.log.Warn("system-runner could not encode its inventory: " + err.Error())
+		return
+	}
+	d.mu.Lock()
+	same := bytes.Equal(data, d.lastInventory)
+	d.mu.Unlock()
+	if same && !force {
+		return
+	}
+	if err := d.session().Send(ctx, inv); err != nil {
+		return
+	}
+	d.mu.Lock()
+	d.lastInventory = data
+	d.mu.Unlock()
+}
+
+// --- the ticks ----------------------------------------------------------------------------------
+
+func (d *Dispatcher) startTicks() {
+	d.mu.Lock()
+	if d.ticking {
+		d.mu.Unlock()
+		return
+	}
+	d.ticking = true
+	d.mu.Unlock()
+	if d.timing.LookEvery > 0 {
+		go d.every(d.timing.LookEvery, func() { d.Report(false) })
+	}
+	if d.timing.UsageEvery > 0 {
+		go d.every(d.timing.UsageEvery, func() {
+			d.lanes.Coalesce(laneUsage, "usage", func(ctx context.Context) {
+				d.mu.Lock()
+				live := d.live
+				d.mu.Unlock()
+				if !live {
+					return
+				}
+				if u := d.a.Housekeeping.Usage(ctx); u != nil {
+					_ = d.session().Send(ctx, *u)
+				}
+			})
+		})
+	}
+}
+
+func (d *Dispatcher) every(period time.Duration, fn func()) {
+	t := time.NewTicker(period)
+	defer t.Stop()
+	for {
+		select {
+		case <-d.stopTicks:
+			return
+		case <-t.C:
+			fn()
+		}
+	}
+}

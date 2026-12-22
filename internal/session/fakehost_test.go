@@ -34,7 +34,7 @@ type fakeHost struct {
 type hostConn struct {
 	c    *websocket.Conn
 	raw  chan []byte
-	auth   string
+	auth string
 }
 
 func newFakeHost(t *testing.T) *fakeHost {
@@ -281,4 +281,3 @@ func eventually(t *testing.T, what string, cond func() bool) {
 func ack(slots int) protocol.Ack {
 	return protocol.Ack{CapabilityVersion: protocol.CapabilityVersion, Slots: slots}
 }
-
