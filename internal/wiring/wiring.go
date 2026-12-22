@@ -256,9 +256,16 @@ func (r *Runner) Run(ctx context.Context) int {
 		defer r.SlowCalls.Close()
 	}
 	code := r.Runtime.Run(ctx)
+	// the work under way is let finish for one docker deadline (qits-4383)
+	finish := r.Env.Settings.DockerTimeout
+	if finish <= 0 {
+		finish = 2 * time.Minute
+	}
+	closeCtx, cancelClose := context.WithTimeout(context.Background(), finish+10*time.Second)
+	defer cancelClose()
+	r.Dispatcher.Close(closeCtx)
 	stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	r.Dispatcher.Close(stopCtx)
 	r.Shipper.Stop(stopCtx)
 	return code
 }
@@ -290,7 +297,10 @@ func (l lifecycle) Decommission(ctx context.Context, teardown []runner.TeardownI
 }
 
 // The leases area answers the purges' questions; a change that breaks it fails the build.
-var _ housekeeping.WorkVolumes = (*leases.Domain)(nil)
+var (
+	_ housekeeping.WorkVolumes = (*leases.Domain)(nil)
+	_ housekeeping.PurgeGuard  = (*leases.Domain)(nil)
+)
 
 // What the leases pick out of the other areas through leases.DepsOf; a change
 // that breaks one fails the build instead of silently dropping the dependency.

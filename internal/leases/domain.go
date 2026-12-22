@@ -22,6 +22,7 @@ import (
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/slots"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/volumes"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/runner"
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/statefile"
 )
 
 // ShrinkRetryEvery is how often every held shrink is tried again, the Java look's tick.
@@ -148,7 +149,22 @@ func NewWith(env runner.Env, deps Deps, seams Seams) (*Domain, error) {
 		deps: deps, shrink: d.execs, probeImage: d.probeImage, now: env.Clock, log: log, quick: d.quickRetry,
 		awaitingMirror: map[string]bool{}, applied: map[string]appliedMemory{}, held: map[string]heldShrink{},
 		retry: map[string]bool{}, silentSince: map[string]time.Time{}, unstarted: map[string][]string{},
-		found: map[string]foundContainer{}, replacing: map[string]bool{}, kept: map[string]keptPreparer{}}
+		found: map[string]foundContainer{}, replacing: map[string]bool{}, kept: map[string]keptPreparer{},
+		waitsSince: map[string]time.Time{}}
+	d.launcher.heldKey = d.holdsWorkKey
+	d.launcher.turns = NewTurns(Makings, func(ids ...string) {
+		if d.env.Kick != nil && !d.closed.Load() {
+			kicks := make([]runner.LeaseID, len(ids))
+			for i, id := range ids {
+				kicks[i] = runner.LeaseID(id)
+			}
+			d.env.Kick(kicks...)
+		}
+	}, env.Clock)
+	if env.Settings.StateDir != "" {
+		d.launcher.marks = statefile.In(env.Settings.StateDir, ReplacingFile)
+		d.launcher.loadReplacing()
+	}
 	if !seams.NoTicker {
 		d.wg.Add(1)
 		go d.tick()
@@ -251,6 +267,16 @@ func (d *Domain) holdsReleaseWork(workKey string) bool {
 		return false
 	}
 	volume, err := d.volumes.Work(workKey)
+	return err == nil && !slices.Contains(e.Purges, volume)
+}
+
+// holdsWorkKey reports whether the latest estate holds key's work volume and purges none of it.
+func (d *Domain) holdsWorkKey(key string) bool {
+	e := d.latest()
+	if e == nil || !slices.Contains(e.WorkVolumes, key) {
+		return false
+	}
+	volume, err := d.volumes.Work(key)
 	return err == nil && !slices.Contains(e.Purges, volume)
 }
 
@@ -447,7 +473,15 @@ func (d *Domain) HoldWorkVolumes(ctx context.Context, e protocol.Estate) error {
 			continue
 		}
 		release := strings.HasPrefix(key, protocol.ReleaseWorkKeyPrefix)
-		if release && d.releaseWork.BindsHeld(ctx) {
+		if release && !here[volume] {
+			// docker may have finished a removal late: what is known of it is asked again (qits-4383)
+			d.releaseWork.NotListed(key)
+		}
+		binds, unsure := false, ""
+		if release {
+			binds, unsure = d.releaseWork.BindsHeldWhy(ctx)
+		}
+		if binds {
 			if why := d.releaseWork.Ensure(ctx, driver, key, deadline); why != "" {
 				d.log.Warn(fmt.Sprintf("system-runner could not make the work volume %s: %s", volume, why))
 			}
@@ -456,7 +490,7 @@ func (d *Domain) HoldWorkVolumes(ctx context.Context, e protocol.Estate) error {
 		if here[volume] {
 			continue
 		}
-		if unsure := d.releaseWork.Unsure(); release && unsure != "" {
+		if unsure != "" {
 			d.log.Warn(fmt.Sprintf("system-runner makes the work volume %s later: %s", volume, unsure))
 			continue
 		}
@@ -761,7 +795,7 @@ func (d *Domain) Look(ctx context.Context) (Look, error) {
 		switch {
 		case seen.Running():
 			state = protocol.LeaseRunning
-		case seen.Starting() || d.launcher.Replacing(seen.LeaseID):
+		case seen.Starting() || d.launcher.Replacing(seen.LeaseID) || d.replaced(e, seen):
 			state = protocol.LeaseStarting
 		}
 		var digest, detail *string
@@ -834,6 +868,24 @@ func (d *Domain) Look(ctx context.Context) (Look, error) {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].LeaseID < out[j].LeaseID })
 	return Look{Leases: out, Volumes: volumesHere}, nil
+}
+
+// replaced reports whether an exited container's exit is not its lease's, by
+// the latest estate e (qits-4383): an entry that asks for another container
+// stopped it to replace it, maybe in the runner before this one, cut off at
+// its hand-over. Java: SystemRunnerDomain.replaced. Before the first estate
+// the dispatcher reports no exit at all; a replacement this runner (or the Go
+// runner before it) began is known here by its mark (Launcher.Replacing).
+func (d *Domain) replaced(e *protocol.Estate, seen containers.Seen) bool {
+	if e == nil {
+		return false
+	}
+	for _, entry := range e.Leases {
+		if entry.LeaseID == seen.LeaseID {
+			return d.launcher.Replaces(entry, seen)
+		}
+	}
+	return false
 }
 
 // workVolumesHere is the runner's own work volumes and every adopted one an estate entry names.

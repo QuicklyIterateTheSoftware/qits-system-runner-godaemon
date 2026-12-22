@@ -14,8 +14,10 @@ import (
 	"fmt"
 	"log/slog"
 	"runtime/debug"
+	"sort"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 type job struct {
@@ -29,15 +31,23 @@ type lane struct {
 }
 
 // Lanes is a set of ordered lanes keyed by string.
+//
+// A job's ctx ends at Close, or when the parent's ends; a job on a lane that
+// finishes (WithFinishing) is let finish its work by Finish instead, and its
+// ctx ends only at the end of Finish's grace, at Close, or at Finish's.
 type Lanes struct {
 	ctx    context.Context
 	cancel context.CancelFunc
-	mu     sync.Mutex
-	lanes  map[string]*lane
-	wg     sync.WaitGroup
-	closed bool
-	busy   int
-	log    *slog.Logger
+	// soft is the ctx of the jobs that do not finish: it ends at Finish too.
+	soft       context.Context
+	softCancel context.CancelFunc
+	finishes   func(key string) bool
+	mu         sync.Mutex
+	lanes      map[string]*lane
+	wg         sync.WaitGroup
+	closed     bool
+	busy       int
+	log        *slog.Logger
 }
 
 // Option configures New.
@@ -53,15 +63,34 @@ func WithLogger(log *slog.Logger) Option {
 	}
 }
 
+// WithFinishing names the lanes whose running job Finish lets finish
+// (qits-4383): a convergence cut between a container's stop and its removal
+// leaves it stopped, and the next runner would read that as the lease's exit.
+// Their jobs' ctx does not end with the parent's either, only at Close or at
+// the end of Finish.
+func WithFinishing(finishes func(key string) bool) Option {
+	return func(l *Lanes) { l.finishes = finishes }
+}
+
 // New is an empty set of lanes; every job's ctx ends when Close is called.
 func New(parent context.Context, opts ...Option) *Lanes {
-	ctx, cancel := context.WithCancel(parent)
-	l := &Lanes{ctx: ctx, cancel: cancel, lanes: map[string]*lane{}, log: slog.Default()}
+	l := &Lanes{lanes: map[string]*lane{}, log: slog.Default()}
 	for _, o := range opts {
 		o(l)
 	}
+	if l.finishes == nil {
+		l.ctx, l.cancel = context.WithCancel(parent)
+	} else {
+		// the finishing jobs outlive the parent: the process's signal ends it
+		l.ctx, l.cancel = context.WithCancel(context.WithoutCancel(parent))
+		stop := context.AfterFunc(parent, l.cancelSoft)
+		go func() { <-l.ctx.Done(); stop() }()
+	}
+	l.soft, l.softCancel = context.WithCancel(l.ctx)
 	return l
 }
+
+func (l *Lanes) cancelSoft() { l.softCancel() }
 
 // Submit queues fn at the end of key's lane. It reports false once closed.
 func (l *Lanes) Submit(key string, fn func(ctx context.Context)) bool {
@@ -144,8 +173,15 @@ func (l *Lanes) run(key string, j *job) {
 				slog.String("stack", string(debug.Stack())))
 		}
 	}()
-	if l.ctx.Err() == nil {
-		j.fn(l.ctx)
+	l.mu.Lock()
+	closed := l.closed
+	l.mu.Unlock()
+	ctx := l.soft
+	if l.finishes != nil && l.finishes(key) {
+		ctx = l.ctx
+	}
+	if !closed && ctx.Err() == nil {
+		j.fn(ctx)
 	}
 }
 
@@ -207,6 +243,34 @@ func (l *Lanes) Close() {
 	l.closed = true
 	l.mu.Unlock()
 	l.cancel()
+}
+
+// Finish refuses new jobs and skips the queued ones, as Close does, but lets
+// the running job of each finishing lane (WithFinishing) end its work, for
+// grace at most, or until ctx ends; the others' ctx ends at once. Then every
+// ctx ends. It reports whether all had ended by then; Wait waits for the
+// goroutines that had not. Java: SystemRunnerDomain.finish.
+func (l *Lanes) Finish(ctx context.Context, grace time.Duration) bool {
+	l.mu.Lock()
+	l.closed = true
+	l.mu.Unlock()
+	l.softCancel()
+	defer l.cancel()
+	wait, cancel := context.WithTimeout(ctx, grace)
+	defer cancel()
+	return l.Wait(wait)
+}
+
+// Running is the keys whose lane has work, sorted.
+func (l *Lanes) Running() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make([]string, 0, len(l.lanes))
+	for k := range l.lanes {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // Wait waits until every lane goroutine has returned, or ctx ends.

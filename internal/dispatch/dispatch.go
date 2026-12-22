@@ -88,6 +88,15 @@ const (
 	laneSignIn      = "signin"
 )
 
+// finishes reports whether a lane's running job is let finish when the
+// process ends (qits-4383): a lease's convergence, a work volume's making and
+// a purge. Cut between a container's stop and its removal, a lease would read
+// as exited to the next runner; between create and start, it waits a docker
+// deadline; in a purge, a checkout is left half removed.
+func finishes(key string) bool {
+	return strings.HasPrefix(key, "lease/") || key == laneWorkVolumes || key == lanePurge
+}
+
 // LeaseLane is lease id's convergence lane.
 func LeaseLane(id runner.LeaseID) string { return "lease/" + string(id) }
 
@@ -142,7 +151,7 @@ func New(ctx context.Context, env runner.Env, a Areas, timing Timing) *Dispatche
 	log := env.Logger("dispatch")
 	d := &Dispatcher{
 		env: env, a: a, timing: timing, log: log,
-		lanes:     lanes.New(ctx, lanes.WithLogger(log)),
+		lanes:     lanes.New(ctx, lanes.WithLogger(log), lanes.WithFinishing(finishes)),
 		entries:   map[runner.LeaseID]protocol.LeaseEntry{},
 		settled:   map[runner.LeaseID]uint64{},
 		outcomes:  map[runner.LeaseID]leases.Outcome{},
@@ -320,9 +329,12 @@ func (d *Dispatcher) OnDropped(ctx context.Context, ids []string, s runner.Sessi
 }
 
 // OnSessionLost marks the domain not live; the next inventory is sent whole.
+// Nothing is converged from the lost connection's estate any more (qits-4383,
+// Java: estateThisSession): the server may have given its leases away meanwhile.
 func (d *Dispatcher) OnSessionLost() {
 	d.mu.Lock()
 	d.live = false
+	d.estateThisSession = false
 	d.lastInventory = nil
 	d.mu.Unlock()
 }
@@ -427,10 +439,25 @@ func (d *Dispatcher) OnDecommission(ctx context.Context, _ runner.Session) {
 	d.a.Leases.StopAll(ctx)
 }
 
-// Close stops the dispatcher's lanes and ticks (process exit).
+// Close stops the dispatcher's lanes and ticks (process exit). The work a
+// lease, work volume or purge lane is at is let finish, for one docker
+// deadline at most or until ctx ends, and none begins another (qits-4383, Java:
+// SystemRunnerDomain.finish): a hand-over or a SIGTERM must not leave a lease's
+// container stopped and not made again. After a decommission everything goes
+// at once.
 func (d *Dispatcher) Close(ctx context.Context) {
 	d.closing.Store(true)
-	d.stop()
+	d.stopOnce.Do(func() { close(d.stopTicks) })
+	if !d.decommissioning.Load() {
+		grace := d.env.Settings.DockerTimeout
+		if grace <= 0 {
+			grace = 2 * time.Minute
+		}
+		if !d.lanes.Finish(ctx, grace) {
+			d.log.Warn(fmt.Sprintf("system-runner exits while it works on %v", d.lanes.Running()))
+		}
+	}
+	d.lanes.Close()
 	d.lanes.Wait(ctx)
 	d.a.Leases.Close()
 	d.a.SignIns.Stop()
@@ -666,9 +693,17 @@ func (d *Dispatcher) kickOne(id runner.LeaseID) {
 }
 
 // convergeLease runs on lease/<id>: the newest entry, or the removal when the
-// newest estate no longer lists it.
+// newest estate no longer lists it. Nothing at all before an estate came on
+// this connection (qits-4383): a new process lists no lease yet, so a kick
+// then (an exec's cancel, a pull that settled) would remove a running one; and
+// a lost connection's estate may hand out leases the server gave away.
 func (d *Dispatcher) convergeLease(ctx context.Context, id runner.LeaseID) {
 	d.mu.Lock()
+	if !d.estateThisSession {
+		d.mu.Unlock()
+		d.log.Debug(fmt.Sprintf("system-runner leaves lease %s as it is until an estate comes on this connection", id))
+		return
+	}
 	entry, listed := d.entries[id]
 	images := d.ack.SlotImages
 	d.mu.Unlock()
@@ -721,13 +756,52 @@ func (d *Dispatcher) Inventory(ctx context.Context) (protocol.Inventory, bool) {
 	return d.inventoryOf(ctx, look), true
 }
 
-func (d *Dispatcher) look(ctx context.Context) (leases.Look, bool) {
+// listing is a look, and the convergences counted when it began: a lease
+// whose lane worked since may be missing from it, or be there as it was before.
+type listing struct {
+	leases.Look
+	began uint64
+}
+
+func (d *Dispatcher) look(ctx context.Context) (listing, bool) {
+	d.mu.Lock()
+	began := d.convergences
+	d.mu.Unlock()
 	look, err := d.a.Leases.Look(ctx)
 	if err != nil {
 		d.log.Debug("system-runner could not look at its leases: " + err.Error())
-		return leases.Look{}, false
+		return listing{}, false
 	}
-	return look, true
+	return listing{Look: look, began: began}, true
+}
+
+// busy reports whether lease id's lane works now, or ended a convergence
+// after a look that began at began: what the look says of it, or that it
+// lacks it, may be from before (qits-4383). Under d.mu.
+func (d *Dispatcher) busy(id runner.LeaseID, began uint64) bool {
+	return d.lanes.Pending(LeaseLane(id)) || d.settled[id] > began
+}
+
+// The details of a STARTING lease that has nothing better to say (qits-4383):
+// qits-system fails a lease it granted 10 minutes ago, and quarantines the
+// node, when a report gives no reason for the wait; and a report without one
+// wipes the reason it stored before.
+const (
+	beingMade   = "its container is being made"
+	notStarted  = "its container is not started yet"
+	noContainer = "it has no container yet"
+)
+
+// startingWhy is why lease id is STARTING: what its last convergence said
+// when that was STARTING too, else what is known here. Never nil. Under d.mu.
+func (d *Dispatcher) startingWhy(id runner.LeaseID, began uint64, otherwise string) *string {
+	if o, ok := d.outcomes[id]; ok && o.State == protocol.LeaseStarting && o.Detail != nil {
+		return o.Detail
+	}
+	if d.busy(id, began) {
+		return protocol.Ptr(beingMade)
+	}
+	return protocol.Ptr(otherwise)
 }
 
 // releaseGone releases the slot of every held lease docker no longer reports
@@ -787,24 +861,33 @@ func (d *Dispatcher) pruneSettled(s runner.Session, began uint64) {
 	}
 }
 
-func (d *Dispatcher) inventoryOf(ctx context.Context, look leases.Look) protocol.Inventory {
+// noEstateYet is why an exited container is STARTING before the first estate.
+const noEstateYet = "its container has exited; the estate is to say whether its lease is over"
+
+func (d *Dispatcher) inventoryOf(ctx context.Context, look listing) protocol.Inventory {
 	reports := d.a.Facts.Enrich(ctx, slices.Clone(look.Leases))
 	d.mu.Lock()
+	noEstate := d.estate == nil
 	seen := map[string]bool{}
 	for i := range reports {
 		id := runner.LeaseID(reports[i].LeaseID)
 		seen[reports[i].LeaseID] = true
 		o, ok := d.outcomes[id]
+		if noEstate && reports[i].State == protocol.LeaseExited {
+			// qits-4383: the runner before this one may have stopped it to
+			// replace it, and qits-system takes an exit as final; the estate says
+			reports[i].State, reports[i].ExitCode, reports[i].OOMKilled = protocol.LeaseStarting, nil, nil
+			reports[i].Detail = protocol.Ptr(noEstateYet)
+		}
 		switch {
 		case ok && o.Failed:
 			reports[i].State = protocol.LeaseFailed
 			reports[i].Detail = o.Detail
-		case ok && reports[i].State == protocol.LeaseStarting && reports[i].Detail == nil &&
-			o.State == protocol.LeaseStarting:
+		case reports[i].State == protocol.LeaseStarting && (reports[i].Detail == nil ||
+			ok && o.State == protocol.LeaseStarting && o.Detail != nil):
 			// said for a container that is made and not started too (qits-4383):
-			// qits-system fails a lease it granted 10 minutes ago and quarantines
-			// the node when a report gives no reason for the wait
-			reports[i].Detail = o.Detail
+			// a wait always says why
+			reports[i].Detail = d.startingWhy(id, look.began, notStarted)
 		}
 	}
 	for id, entry := range d.entries {
@@ -817,14 +900,23 @@ func (d *Dispatcher) inventoryOf(ctx context.Context, look leases.Look) protocol
 		case converged && o.Failed:
 			r.State, r.Detail = protocol.LeaseFailed, o.Detail
 		case entry.Desired == protocol.DesiredRunning:
-			r.State = protocol.LeaseStarting
-			if converged && o.State == protocol.LeaseStarting {
-				r.Detail = o.Detail
-			}
+			r.State, r.Detail = protocol.LeaseStarting, d.startingWhy(id, look.began, noContainer)
+		case d.busy(id, look.began):
+			// qits-4383: ended while its container is made, which this look
+			// may have missed; ENDED would give its memory and volume away
+			r.State, r.Detail = protocol.LeaseStarting, protocol.Ptr(beingMade)
 		default:
 			r.State = protocol.LeaseEnded
 		}
 		reports = append(reports, r)
+	}
+	for id := range d.known {
+		if _, listed := d.entries[id]; listed || seen[string(id)] || !d.busy(id, look.began) {
+			continue
+		}
+		// the same for one the estate no longer lists: missing reads as ended too
+		reports = append(reports, protocol.LeaseReport{LeaseID: string(id), State: protocol.LeaseStarting,
+			Detail: protocol.Ptr(beingMade)})
 	}
 	d.mu.Unlock()
 	sort.Slice(reports, func(i, j int) bool { return reports[i].LeaseID < reports[j].LeaseID })
@@ -845,14 +937,11 @@ func (d *Dispatcher) sendInventory(ctx context.Context, force bool) {
 	if !live || d.decommissioning.Load() {
 		return
 	}
-	d.mu.Lock()
-	began := d.convergences
-	d.mu.Unlock()
 	look, ok := d.look(ctx)
 	if !ok {
 		return
 	}
-	d.releaseGone(look, began)
+	d.releaseGone(look.Look, look.began)
 	inv := d.inventoryOf(ctx, look)
 	data, err := protocol.Encode(inv)
 	if err != nil {

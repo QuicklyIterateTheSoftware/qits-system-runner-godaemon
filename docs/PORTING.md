@@ -672,3 +672,33 @@ waits for, runs under `min(10 s, docker deadline)` (`inspectDeadline`).
 
 None in the area. Sign-in `docker run -i` calls are excluded from the slow-call
 log by `runner.DockerVerb` already.
+
+## Review: lane faults against qits-4383 (findings 1 to 13)
+
+An independent review of the Go runner (at `5b9764b`) against the four
+qits-4383 review rounds of the Java (`ticket/qits-4383`, `ee6790a`) found lane
+faults the Java's serial `origin/main` never had. Its 14 tests are
+`internal/leases/rv_test.go`, `internal/dispatch/rv_test.go` and
+`internal/runner/rv_test.go` (`TestRv...`), kept as the review wrote them.
+The behaviour is the Java's; the structure stays Go's: each lease converges
+on its own lane, and memory changes and ends never wait for a making turn.
+
+| # | Fault | Fix | Tests |
+|---|---|---|---|
+| 1 | A look over a refresh read the stopped container as EXITED once `replacing` was cleared | `containers.Changing/Settled/Unchanged` (Java `changing/settled/unsettled`): a sequence per listing; a container being changed, or changed since the listing began, is answered as last read and not inspected, also when its change began during its inspect. The launcher marks every stop/rm, create/start and end | `TestRvALookOverAReplacementNeverSaysExited`; `containers/changing_test.go` |
+| 2 | Close and SIGTERM cut every job at once; the successor read a cut replacement as EXITED 143 | `lanes.WithFinishing` + `Lanes.Finish`: on `Dispatcher.Close` new jobs are refused, queued ones skipped, the running job of a `lease/`, `node/work-volumes` or `node/purge` lane finishes for one docker deadline (`wiring.Run` waits that long plus 10 s), the rest is cut at once; a SIGTERM no longer cuts those lanes; a decommission still cuts all. `Launcher.Replaces` (Java `replaces()`): an exited container of another spec, mounts or generation than the estate's RUNNING entry is STARTING. The dispatcher reports no exit before the first estate. Go-only: the replacements under way are kept in the state file `lease-replacements`, so the next Go runner reports the stopped container STARTING and finishes the replacement even when the entry is its own again | `TestRvCloseLetsALaneFinishItsWork`, `TestRvACutReplacementIsNotTheLeasesExit`; `lanes/finish_test.go`, `leases/replacing_test.go`, `dispatch/handover_test.go` |
+| 3 | STARTING without a detail (first convergence under way, or an old listing) | `Dispatcher.startingWhy`: the lane's own STARTING reason, else "its container is being made" while its lane works or worked since the listing began (`listing.began`), else "its container is not started yet" / "it has no container yet". Never nil | `TestRvALeaseBeingMadeSaysWhyItWaits`, `TestRvAnOldListingOfALeaseJustMadeSaysWhyItWaits`; `dispatch/waits_test.go` |
+| 4 | No limit on makings | `leases.Turns` (Java `LeaseLanes` turns): 3 makings, one per work volume (with a request's git volume), one image build (the builder); taken in `Launcher.run` before the old container goes and before create touches a volume, and before a made container is started. Never blocking: STARTING "waits for its turn to be made", silent, SilentMax standing still (`waited`), the pull started all the same; given in the order asked and the lease kicked. A turn ends with its convergence (`Turns.Run`); one not asked for again, or whose lane does not run within `GivenFor` (2 min, a skipped convergence), is dropped. Purges stay one lane. Inspects capped at 16 (`containers.InspectsAtOnce`; one that gets none within its deadline did not answer) | `TestRvMakingsAtOnce`; `leases/turns_test.go`, `containers/inspects_test.go` |
+| 5 | A purge removed the directory of a new hold | `Purger` asks `StillPurged` (newest estate) before each volume, says `ReleaseWorkPurging` before docker is asked; `ReleaseWork` counts holds per key, and `Remove` keeps the directory and the git volume when the key was held since the purge began (git volume under its own lock, which `EnsureGit` takes too). Differs from the review's "hold the key's lock over the whole purge": that would keep the new hold waiting, and the review's own test wants it made meanwhile | `TestRvAPurgeNeverRemovesTheDirectoryOfANewHold`; `volumes/purging_test.go`, `housekeeping/purgeguard_test.go`, `leases/purges_test.go` |
+| 6 | After a late volume rm the runner believed the volume there | `Purging` forgets made/plain and marks the directory half removed (Java `purging`); only docker's clear refusal undoes it (`Kept`). While half removed `Ensure` asks docker every time (Java `found`); `HoldWorkVolumes` forgets a request volume docker does not list (`NotListed`) | `TestRvAVolumeDockerRemovedLateIsMadeAgain`; `volumes/purging_test.go` |
+| 7 | A lease ended while being made was reported ENDED, or missing | while its lane works or worked since the listing began, an ENDED entry, and a lease no longer listed, is STARTING "its container is being made" | `TestRvALeaseEndedWhileItIsMadeIsNotReportedEnded`; `TestALeaseNoLongerListedIsStartingWhileItsContainerIsMade` |
+| 8 | A cancel before the first estate removed a running lease | `convergeLease` does nothing before an estate came on this connection | `TestRvACancelBeforeTheFirstEstateRemovesNothing` |
+| 9 | Work went on from a lost connection's estate | `OnSessionLost` forgets that an estate came (Java `estateThisSession`), so the check of 8 holds | `TestRvNothingIsMadeFromAnEstateOfALostConnection`; `TestTheNextConnectionsEstateConvergesAgain` |
+| 10 | A workspace waited for a release volume's docker trouble | `ReleaseWork.BindsWhy/BindsHeldWhy` return the caller's own reason; `create` asks only for a request's key | `TestRvAWorkspaceDoesNotWaitForAReleaseVolume`; `TestBindsSaysWhyOfItsOwnCall` |
+| 11 | A held request's lease, quicker than `node/work-volumes`, made it plain | for a key the estate holds, `create` uses `BindsHeld` and `Ensure` | `TestRvAHeldRequestVolumeIsBoundWhenItsLeaseIsQuicker` |
+| 12 | A slow overlay join failed the lease | `attaching to network failed ... deadline exceeded` is unsettled | `TestRvASlowOverlayJoinIsUnsettled`; `runner/overlay_test.go` |
+| 13 | A kept preparer whose looks timed out was replaced after 5 min, with commands in it | `ShrinkWait.Unanswered` (timed out, docker not reached, backed off); `keepsPreparer` counts only looks docker answered with an error, and the time up to an unanswered look is not counted | `leases/unread_test.go` |
+
+Of 14 to 19, 15 (the purge list is a snapshot) is closed by `StillPurged`
+and 19 (a builder replaced between two image builds) by the image builds'
+single turn; the others stand.

@@ -89,10 +89,14 @@ var (
 
 // ShrinkWait is why a smaller memory limit waits (qits-4348). ByWork: it
 // waits only for a command that runs or starts, which is no fault.
+// Unanswered: the look into the container got no answer of docker's at all
+// (it timed out, docker was not reached, or it is backed off after a
+// timeout), so nothing is known of what runs in it (qits-4294 review, 13).
 // Java: LeaseLauncher.ShrinkWait.
 type ShrinkWait struct {
-	Why    string
-	ByWork bool
+	Why        string
+	ByWork     bool
+	Unanswered bool
 }
 
 // Look is what a look before a smaller limit found: why the limit waits (nil:
@@ -872,11 +876,11 @@ func (e *Execs) WhenIdle(ctx context.Context, leaseID, container string, act fun
 	l := e.limitOf(leaseID)
 	starts := l.startsNow()
 	if l.backedOff(e.d.Now()) {
-		return &ShrinkWait{Why: "the last look into it timed out"}
+		return &ShrinkWait{Why: "the last look into it timed out", Unanswered: true}
 	}
 	f := e.read(ctx, l, leaseID, container)
 	if f.unread != nil {
-		return &ShrinkWait{Why: "what runs in it could not be read: " + *f.unread}
+		return &ShrinkWait{Why: "what runs in it could not be read: " + *f.unread, Unanswered: f.silent}
 	}
 	if len(f.runs) > 0 {
 		return &ShrinkWait{Why: "exec " + f.runs[0].id + " runs in it", ByWork: true}
@@ -898,7 +902,9 @@ type run struct {
 }
 
 type found struct {
-	unread          *string
+	unread *string
+	// silent: unread because docker gave no answer at all
+	silent          bool
 	left            string
 	runs            []run
 	need, unwritten int64
@@ -938,7 +944,7 @@ func (e *Execs) read(ctx context.Context, l *limit, leaseID, container string) f
 	}
 	if !ran.OK() || !done {
 		why := names.Brief(ran.Detail())
-		return found{unread: &why}
+		return found{unread: &why, silent: ran.TimedOut || runner.DockerSilent(ran.Detail())}
 	}
 	var f found
 	for _, line := range lines {
