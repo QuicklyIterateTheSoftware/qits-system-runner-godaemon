@@ -297,7 +297,10 @@ func (l lifecycle) Decommission(ctx context.Context, teardown []runner.TeardownI
 }
 
 // The leases area answers the purges' questions; a change that breaks it fails the build.
-var _ housekeeping.WorkVolumes = (*leases.Domain)(nil)
+var (
+	_ housekeeping.WorkVolumes = (*leases.Domain)(nil)
+	_ housekeeping.PurgeGuard  = (*leases.Domain)(nil)
+)
 
 // What the leases pick out of the other areas through leases.DepsOf; a change
 // that breaks one fails the build instead of silently dropping the dependency.

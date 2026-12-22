@@ -462,6 +462,10 @@ func (d *Domain) HoldWorkVolumes(ctx context.Context, e protocol.Estate) error {
 			continue
 		}
 		release := strings.HasPrefix(key, protocol.ReleaseWorkKeyPrefix)
+		if release && !here[volume] {
+			// docker may have finished a removal late: what is known of it is asked again (qits-4383)
+			d.releaseWork.NotListed(key)
+		}
 		if release && d.releaseWork.BindsHeld(ctx) {
 			if why := d.releaseWork.Ensure(ctx, driver, key, deadline); why != "" {
 				d.log.Warn(fmt.Sprintf("system-runner could not make the work volume %s: %s", volume, why))

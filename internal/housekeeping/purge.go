@@ -26,6 +26,21 @@ type WorkVolumes interface {
 	ReleaseWorkPurged(ctx context.Context, workKey string)
 }
 
+// PurgeGuard is what the leases area also answers of a purge (qits-4383);
+// optional, so the purges of a WorkVolumes without it are as before.
+type PurgeGuard interface {
+	// StillPurged reports whether the newest estate still purges volume and
+	// holds its work key no more: a purge list is the estate's of when the
+	// purge was ready, and a later one may hold the key again.
+	StillPurged(volume string) bool
+	// ReleaseWorkPurging is said before a RELEASE request's volume is removed:
+	// nothing of it is taken as there from now on, and a hold after this
+	// moment wins over the purge.
+	ReleaseWorkPurging(workKey string)
+	// ReleaseWorkKept is said when docker refused that removal clearly.
+	ReleaseWorkKept(workKey string)
+}
+
 // ErrNoWorkVolumes is Purge without the leases area's WorkVolumes: nothing is purged.
 var ErrNoWorkVolumes = errors.New("the purges are not wired to the leases area's work volumes: nothing is purged")
 
@@ -96,6 +111,7 @@ func (p *Purger) Purge(ctx context.Context, e protocol.Estate) error {
 			mounted[work] = true
 		}
 	}
+	guard, _ := p.volumes.(PurgeGuard)
 	for _, volume := range e.Purges {
 		key, work := WorkKeyOf(p.runnerID, volume)
 		if !work && !Purgeable(volume) {
@@ -111,16 +127,27 @@ func (p *Purger) Purge(ctx context.Context, e protocol.Estate) error {
 			p.log.Warn(fmt.Sprintf("system-runner refused to purge %s: %v", volume, err))
 			continue
 		}
+		if guard != nil && !guard.StillPurged(volume) {
+			p.log.Info(fmt.Sprintf("system-runner keeps %s: the newest estate holds it again", volume))
+			continue
+		}
+		request := work && strings.HasPrefix(key, protocol.ReleaseWorkKeyPrefix)
+		if request && guard != nil {
+			guard.ReleaseWorkPurging(key) // before docker is asked: it may remove it after its deadline
+		}
 		gone := p.docker.Run(ctx, argv)
 		if gone.OK() {
 			p.log.Info("system-runner purged " + volume)
 		} else if !runner.Absent(gone.Detail()) {
 			p.log.Warn(fmt.Sprintf("system-runner could not purge %s: %s", volume, gone.Detail()))
+			if request && guard != nil && !runner.DockerUnsettled(gone.Detail()) {
+				guard.ReleaseWorkKept(key) // else docker may still remove it
+			}
 			continue
 		}
 		// qits-3601, qits-3510: a release request's data is its directory in
 		// the release work volume, and its bound git volume goes first.
-		if work && strings.HasPrefix(key, protocol.ReleaseWorkKeyPrefix) {
+		if request {
 			p.volumes.ReleaseWorkPurged(ctx, key)
 		}
 	}

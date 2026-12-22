@@ -74,6 +74,11 @@ type ReleaseWork struct {
 	madeKeys    map[string]bool
 	plain       map[string]bool
 	keys        map[string]*keyLock
+	// holds counts, per key, the Ensures that found or made its volume, and
+	// purgeAt is that count when its purge began (Purging): a purge that is
+	// overtaken by a new hold removes nothing of it (qits-4383).
+	holds   map[string]uint64
+	purgeAt map[string]uint64
 }
 
 type keyLock struct {
@@ -91,7 +96,8 @@ func NewReleaseWork(d *runner.Docker, v *Volumes, ownImage func() string, helper
 		ownImage = func() string { return "" }
 	}
 	return &ReleaseWork{targetID: v.TargetID(), docker: d, volumes: v, ownImage: ownImage, helpers: helpers, log: log,
-		halfRemoved: map[string]bool{}, madeKeys: map[string]bool{}, plain: map[string]bool{}, keys: map[string]*keyLock{}}
+		halfRemoved: map[string]bool{}, madeKeys: map[string]bool{}, plain: map[string]bool{}, keys: map[string]*keyLock{},
+		holds: map[string]uint64{}, purgeAt: map[string]uint64{}}
 }
 
 // lock serialises the work of one key.
@@ -114,6 +120,64 @@ func (w *ReleaseWork) lock(key string) func() {
 		}
 		w.mu.Unlock()
 	}
+}
+
+// gitLock serialises the bound git volume of one key: its removal by a purge
+// and its making by EnsureGit. Taken after the key's lock, never before it.
+func (w *ReleaseWork) gitLock(key string) func() { return w.lock("\x00git/" + key) }
+
+// Purging is said before the volume of workKey is purged (qits-4383, Java:
+// ReleaseWork.purging): no preparer command enters its directory from here
+// on, and it is as good as half removed, as qits-system may forget the purge
+// once the volume is gone; and a volume docker removes after a deadline is
+// never taken as there. A hold of the key after this moment wins over the
+// purge (Remove).
+func (w *ReleaseWork) Purging(workKey string) {
+	unlock := w.lock(workKey)
+	defer unlock()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	delete(w.madeKeys, workKey)
+	delete(w.plain, workKey)
+	w.halfRemoved[workKey] = true
+	w.purgeAt[workKey] = w.holds[workKey]
+}
+
+// Kept is said when docker refused to remove that volume: a volume that is
+// there has a whole directory.
+func (w *ReleaseWork) Kept(workKey string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	delete(w.halfRemoved, workKey)
+	delete(w.purgeAt, workKey)
+}
+
+// NotListed is said when docker did not list the volume of workKey: what is
+// known of it may be from before a removal docker finished late (qits-4383),
+// so the next Ensure asks docker again.
+func (w *ReleaseWork) NotListed(workKey string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	delete(w.madeKeys, workKey)
+	delete(w.plain, workKey)
+}
+
+// heldSince reports whether workKey was held since its count was at.
+func (w *ReleaseWork) heldSince(workKey string, at uint64) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.holds[workKey] != at
+}
+
+func (w *ReleaseWork) held(workKey string, made bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if made {
+		w.madeKeys[workKey] = true
+	} else {
+		w.plain[workKey] = true
+	}
+	w.holds[workKey]++
 }
 
 // Active reports whether the latest estate has a running preparer.
@@ -226,7 +290,8 @@ const noImage = "system-runner knows no image of its own to make the release wor
 func (w *ReleaseWork) Ensure(ctx context.Context, driver docker.ContainersDriver, workKey string, deadline time.Duration) string {
 	unlock := w.lock(workKey)
 	defer unlock()
-	if w.has(w.madeKeys, workKey) || w.has(w.plain, workKey) {
+	// while docker may still finish a removal it did not answer, it is asked every time
+	if !w.has(w.halfRemoved, workKey) && (w.has(w.madeKeys, workKey) || w.has(w.plain, workKey)) {
 		return ""
 	}
 	name, err := w.volumes.Work(workKey)
@@ -238,13 +303,11 @@ func (w *ReleaseWork) Ensure(ctx context.Context, driver docker.ContainersDriver
 		return err.Error()
 	}
 	if there {
-		if strings.HasSuffix(device, "/"+workKey) {
-			w.set(w.madeKeys, workKey, true)
-		} else {
-			w.set(w.plain, workKey, true)
-		}
+		w.held(workKey, strings.HasSuffix(device, "/"+workKey))
 		return ""
 	}
+	w.set(w.madeKeys, workKey, false)
+	w.set(w.plain, workKey, false)
 	if root := w.EnsureRoot(ctx, driver, deadline); !root.OK {
 		return "docker could not create the volume " + w.Volume() + ": " + names.Brief(root.Detail)
 	}
@@ -265,7 +328,7 @@ func (w *ReleaseWork) Ensure(ctx context.Context, driver docker.ContainersDriver
 	if r := w.helpers.Run(ctx, w.BindSpec(image, name, mp+"/"+workKey, workKey), deadline); !r.OK() {
 		return "docker could not create the volume " + name + ": " + names.Brief(r.Detail())
 	}
-	w.set(w.madeKeys, workKey, true)
+	w.held(workKey, true)
 	w.log.Info("system-runner made the work volume " + name + ", bound to " + w.Volume() + "/" + workKey)
 	return ""
 }
@@ -338,6 +401,8 @@ func (w *ReleaseWork) purgeOver(ctx context.Context, image, workKey string, dead
 func (w *ReleaseWork) EnsureGit(ctx context.Context, driver docker.ContainersDriver, workKey string, deadline time.Duration) string {
 	unlock := w.lock(workKey)
 	defer unlock()
+	unlockGit := w.gitLock(workKey)
+	defer unlockGit()
 	if !w.has(w.madeKeys, workKey) {
 		return "the work volume of " + workKey + " is not bound into " + w.Volume() + ", so its git store cannot be mounted read-only"
 	}
@@ -396,16 +461,47 @@ func (w *ReleaseWork) device(ctx context.Context, name string) (string, bool, er
 // volume: first its bound git volume, then the directory. Never fails; a
 // failure is logged. A helper that does not answer in time is removed in the
 // background (qits-4386); what it left is finished by the next Ensure.
+//
+// A hold of the key since its purge began (Purging; else since this call)
+// wins (qits-4383): qits-system allows a new hold once it sees the volume
+// gone, and the new hold's directory, its git volume and its checkout are
+// never removed. What the purge left then stays.
 func (w *ReleaseWork) Remove(ctx context.Context, driver docker.ContainersDriver, workKey string, deadline time.Duration) {
-	w.removeGit(ctx, driver, workKey, deadline)
-	w.RemoveDirectory(ctx, workKey, deadline)
+	w.mu.Lock()
+	at, purging := w.purgeAt[workKey]
+	if !purging {
+		at = w.holds[workKey]
+	}
+	delete(w.purgeAt, workKey)
+	w.mu.Unlock()
+	if !w.removeGit(ctx, driver, workKey, deadline, at) {
+		return
+	}
+	w.removeDirectory(ctx, workKey, deadline, &at)
 }
 
-func (w *ReleaseWork) removeGit(ctx context.Context, driver docker.ContainersDriver, workKey string, deadline time.Duration) {
+// overtaken logs a purge a new hold of workKey came before, and says so.
+func (w *ReleaseWork) overtaken(workKey string, at uint64) bool {
+	if !w.heldSince(workKey, at) {
+		return false
+	}
+	w.log.Info("system-runner keeps what is left of the release work directory " + workKey +
+		": the key is held again since its purge began")
+	return true
+}
+
+// removeGit is false when the purge was overtaken.
+func (w *ReleaseWork) removeGit(ctx context.Context, driver docker.ContainersDriver, workKey string, deadline time.Duration,
+	at uint64) bool {
+	unlock := w.gitLock(workKey)
+	defer unlock()
+	if w.overtaken(workKey, at) {
+		return false
+	}
 	name, err := w.volumes.WorkGit(workKey)
 	if err != nil {
 		w.log.Warn("system-runner could not purge the git volume of " + workKey + ": " + err.Error())
-		return
+		return true
 	}
 	gone := op(driver.RemoveVolume(ctx, name, deadline))
 	if gone.OK {
@@ -413,12 +509,21 @@ func (w *ReleaseWork) removeGit(ctx context.Context, driver docker.ContainersDri
 	} else if !names.Absent(gone.Detail) {
 		w.log.Warn("system-runner could not purge " + name + ": " + gone.Detail)
 	}
+	return true
 }
 
 // RemoveDirectory is Remove's directory alone.
 func (w *ReleaseWork) RemoveDirectory(ctx context.Context, workKey string, deadline time.Duration) {
+	w.removeDirectory(ctx, workKey, deadline, nil)
+}
+
+// removeDirectory removes nothing when at is given and the key was held since.
+func (w *ReleaseWork) removeDirectory(ctx context.Context, workKey string, deadline time.Duration, at *uint64) {
 	unlock := w.lock(workKey)
 	defer unlock()
+	if at != nil && w.overtaken(workKey, *at) {
+		return
+	}
 	w.set(w.madeKeys, workKey, false)
 	w.set(w.plain, workKey, false)
 	w.set(w.halfRemoved, workKey, true)
