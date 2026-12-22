@@ -115,6 +115,11 @@ type Launcher struct {
 	// lease's exit to the next one either. No path: kept in memory alone.
 	marks   statefile.File
 	marksMu sync.Mutex
+
+	// turns is who may make a container now (qits-4383); waitsSince is since
+	// when a lease waits for its turn.
+	turns      *Turns
+	waitsSince map[string]time.Time
 }
 
 // ReplacingFile is the state file that keeps the leases whose container is
@@ -257,6 +262,11 @@ func (l *Launcher) Retain(running map[string]bool) {
 	for id := range l.silentSince {
 		if !running[id] {
 			delete(l.silentSince, id)
+		}
+	}
+	for id := range l.waitsSince {
+		if !running[id] {
+			delete(l.waitsSince, id)
 		}
 	}
 	for id := range l.unstarted {
@@ -402,17 +412,70 @@ func (l *Launcher) removed(leaseID string) {
 // Converge brings the node to the entry's desired state. Never panics: a failure is the outcome's.
 func (l *Launcher) Converge(ctx context.Context, entry protocol.LeaseEntry, images protocol.SlotImages) Outcome {
 	var o Outcome
-	if entry.Desired == protocol.DesiredEnded {
-		o = l.End(ctx, entry.LeaseID)
-	} else {
-		o = l.run(ctx, entry, images)
-	}
+	l.turns.Run(entry.LeaseID, func() {
+		if entry.Desired == protocol.DesiredEnded {
+			o = l.end(ctx, entry.LeaseID)
+		} else {
+			o = l.run(ctx, entry, images)
+		}
+	})
 	if !o.Silent {
 		l.mu.Lock()
 		delete(l.silentSince, entry.LeaseID)
+		delete(l.waitsSince, entry.LeaseID)
 		l.mu.Unlock()
 	}
 	return o
+}
+
+// inTurn reports whether the lease may be made now (Turns, qits-4383): on its
+// work volume alone, and with the builder alone when it builds images. When
+// not, it is converged again once it may; until then it waits, and docker's
+// SilentMax stands still.
+func (l *Launcher) inTurn(entry protocol.LeaseEntry, policy *slots.Policy, workVolume string) bool {
+	var alone []string
+	if workVolume != "" {
+		alone = append(alone, workVolume)
+		if key := deref(entry.WorkVolume); strings.HasPrefix(key, protocol.ReleaseWorkKeyPrefix) && !policy.Preparer() {
+			if git, err := l.volumes.WorkGit(key); err == nil {
+				alone = append(alone, git)
+			}
+		}
+	}
+	if policy.BuildNetwork {
+		alone = append(alone, theBuilder)
+	}
+	ok := l.turns.Begin(entry.LeaseID, alone, true)
+	l.waited(entry.LeaseID, !ok)
+	return ok
+}
+
+// waits is a lease that has no turn yet. The pull of one that has no
+// container is started or told of all the same: it needs no turn.
+func (l *Launcher) waits(ctx context.Context, entry protocol.LeaseEntry, policy *slots.Policy, there bool) Outcome {
+	if !there && entry.Spec != nil {
+		if o := l.awaitingImages(ctx, entry.LeaseID, entry.Spec.Image, policy.BuildNetwork && l.deps.BuildPlane != nil); o != nil {
+			return *o
+		}
+	}
+	return outcome(protocol.LeaseStarting, WaitsForTurn, true)
+}
+
+// waited moves the lease's SilentMax on by the time it waited for its turn
+// (Java: LeaseLauncher.waited): goesOn is that it waits still.
+func (l *Launcher) waited(leaseID string, goesOn bool) {
+	now := l.now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	from, had := l.waitsSince[leaseID]
+	if goesOn {
+		l.waitsSince[leaseID] = now
+	} else {
+		delete(l.waitsSince, leaseID)
+	}
+	if since, silent := l.silentSince[leaseID]; had && silent {
+		l.silentSince[leaseID] = since.Add(now.Sub(from))
+	}
 }
 
 func (l *Launcher) run(ctx context.Context, entry protocol.LeaseEntry, images protocol.SlotImages) Outcome {
@@ -469,7 +532,7 @@ func (l *Launcher) run(ctx context.Context, entry protocol.LeaseEntry, images pr
 			}
 			return of(protocol.LeaseExited)
 		}
-		if o, done := l.resume(ctx, entry, policy, seen, name); done {
+		if o, done := l.resume(ctx, entry, policy, seen, name, workVolume); done {
 			return o
 		}
 	}
@@ -479,6 +542,10 @@ func (l *Launcher) run(ctx context.Context, entry protocol.LeaseEntry, images pr
 		if missing := l.volumes.Missing(ctx, l.docker); missing != "" {
 			return l.unable(leaseID, missing, !there)
 		}
+	}
+	// the old container goes, and the new one comes, in the lease's turn
+	if !l.inTurn(entry, policy, workVolume) {
+		return l.waits(ctx, entry, policy, there)
 	}
 	driver := l.docker.Driver
 	deadline := l.docker.Deadline
@@ -595,12 +662,15 @@ func (l *Launcher) keepsPreparer(ctx context.Context, entry protocol.LeaseEntry,
 // is joined to its networks and started; any other is replaced, but only
 // after docker's deadline, as the runner before this one may just be starting it.
 func (l *Launcher) resume(ctx context.Context, entry protocol.LeaseEntry, policy *slots.Policy, seen containers.Seen,
-	name string) (Outcome, bool) {
+	name, workVolume string) (Outcome, bool) {
 	leaseID := entry.LeaseID
 	l.mu.Lock()
 	_, ours := l.unstarted[leaseID]
 	l.mu.Unlock()
 	if ours {
+		if !l.inTurn(entry, policy, workVolume) {
+			return l.waits(ctx, entry, policy, true), true
+		}
 		settle := l.changes(leaseID)
 		notUp := l.start(ctx, leaseID, name, policy.BuildNetwork, l.docker.Driver, l.docker.Deadline)
 		settle()
@@ -889,6 +959,12 @@ func (l *Launcher) bound(ctx context.Context, entry protocol.LeaseEntry) bool {
 // over. Never ENDED before docker said they are gone. Java: LeaseLauncher.end,
 // and removeOutside's removal of every container of the lease.
 func (l *Launcher) End(ctx context.Context, leaseID string) Outcome {
+	var o Outcome
+	l.turns.Run(leaseID, func() { o = l.end(ctx, leaseID) })
+	return o
+}
+
+func (l *Launcher) end(ctx context.Context, leaseID string) Outcome {
 	name, err := l.names.Container(leaseID)
 	if err != nil {
 		// No container of this runner can carry a name it cannot derive.

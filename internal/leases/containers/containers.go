@@ -39,6 +39,11 @@ const NetworksFormat = "{{range $net, $endpoint := .NetworkSettings.Networks}}{{
 // InspectDeadline is how long one container's inspect may hold up a report or a convergence.
 const InspectDeadline = 10 * time.Second
 
+// InspectsAtOnce is how many inspects run at once (qits-4383): after a
+// restart or an estate every lease converges on its own lane, and a burst of
+// them only lengthens every docker call.
+const InspectsAtOnce = 16
+
 // UnansweredMax is how many inspects of one listing may go unanswered before
 // the rest is not asked any more.
 const UnansweredMax = 3
@@ -107,6 +112,7 @@ type Containers struct {
 	docker   *runner.Docker
 	format   string
 	log      *slog.Logger
+	inspects chan struct{}
 
 	mu         sync.Mutex
 	known      map[string]Seen
@@ -130,7 +136,7 @@ func New(targetID string, d *runner.Docker, log *slog.Logger) *Containers {
 		log = slog.New(slog.DiscardHandler)
 	}
 	return &Containers{
-		targetID: targetID, docker: d, log: log,
+		targetID: targetID, docker: d, log: log, inspects: make(chan struct{}, InspectsAtOnce),
 		format: "{{.Id}}|{{.State.Status}}|{{.State.ExitCode}}|{{index .Config.Labels \"" + identity.WorkLabel() +
 			"\"}}|{{index .Config.Labels \"" + names.SlotTypeLabel() +
 			"\"}}|{{index .Config.Labels \"" + names.SpecHashLabel() +
@@ -236,6 +242,23 @@ func (c *Containers) Deadline() time.Duration {
 	return InspectDeadline
 }
 
+// inspect runs one inspect when one of InspectsAtOnce is free within
+// deadline, which then is its own; else it did not answer in time.
+func (c *Containers) inspect(ctx context.Context, argv []string, deadline time.Duration) runner.DockerResult {
+	t := time.NewTimer(deadline)
+	defer t.Stop()
+	select {
+	case c.inspects <- struct{}{}:
+	case <-t.C:
+		return runner.DockerResult{ExitCode: -1, TimedOut: true, Stderr: fmt.Sprintf(
+			"docker inspect did not answer within %ds: %d inspects ran already", int64(deadline/time.Second), InspectsAtOnce)}
+	case <-ctx.Done():
+		return runner.DockerResult{ExitCode: -1, TimedOut: true, Stderr: "docker inspect was not asked: " + ctx.Err().Error()}
+	}
+	defer func() { <-c.inspects }()
+	return c.docker.RunWithin(ctx, argv, deadline)
+}
+
 // ErrUnreadable is an inspect docker answered with something this cannot read.
 var ErrUnreadable = errors.New("docker answered an unreadable inspect")
 
@@ -246,7 +269,7 @@ func (c *Containers) Inspect(ctx context.Context, name string) (Seen, bool, erro
 	if err != nil {
 		return Seen{}, false, err
 	}
-	r := c.docker.RunWithin(ctx, argv, c.Deadline())
+	r := c.inspect(ctx, argv, c.Deadline())
 	if !r.OK() {
 		if !r.TimedOut && names.Absent(r.Detail()) {
 			return Seen{}, false, nil
@@ -271,7 +294,7 @@ func (c *Containers) Exists(ctx context.Context, name string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	r := c.docker.RunWithin(ctx, argv, c.Deadline())
+	r := c.inspect(ctx, argv, c.Deadline())
 	if r.OK() {
 		return strings.TrimSpace(r.Stdout) != "", nil
 	}
@@ -337,7 +360,7 @@ func (c *Containers) List(ctx context.Context) ([]Seen, error) {
 			if err != nil {
 				return nil, err
 			}
-			r := c.docker.RunWithin(ctx, argv, deadline)
+			r := c.inspect(ctx, argv, deadline)
 			if !r.TimedOut {
 				if !r.OK() && !names.Absent(r.Detail()) {
 					return nil, fmt.Errorf("docker did not answer an inspect of %s: %s", id, r.Detail())

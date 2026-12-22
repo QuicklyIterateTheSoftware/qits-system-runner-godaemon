@@ -149,7 +149,17 @@ func NewWith(env runner.Env, deps Deps, seams Seams) (*Domain, error) {
 		deps: deps, shrink: d.execs, probeImage: d.probeImage, now: env.Clock, log: log, quick: d.quickRetry,
 		awaitingMirror: map[string]bool{}, applied: map[string]appliedMemory{}, held: map[string]heldShrink{},
 		retry: map[string]bool{}, silentSince: map[string]time.Time{}, unstarted: map[string][]string{},
-		found: map[string]foundContainer{}, replacing: map[string]bool{}, kept: map[string]keptPreparer{}}
+		found: map[string]foundContainer{}, replacing: map[string]bool{}, kept: map[string]keptPreparer{},
+		waitsSince: map[string]time.Time{}}
+	d.launcher.turns = NewTurns(Makings, func(ids ...string) {
+		if d.env.Kick != nil && !d.closed.Load() {
+			kicks := make([]runner.LeaseID, len(ids))
+			for i, id := range ids {
+				kicks[i] = runner.LeaseID(id)
+			}
+			d.env.Kick(kicks...)
+		}
+	}, env.Clock)
 	if env.Settings.StateDir != "" {
 		d.launcher.marks = statefile.In(env.Settings.StateDir, ReplacingFile)
 		d.launcher.loadReplacing()
