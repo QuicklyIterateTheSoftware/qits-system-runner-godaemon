@@ -59,7 +59,9 @@ func ArtifactsEnvText(gateway string) string {
 }
 
 // NodeGitURL is http://<gateway>:47380/git/.
-func NodeGitURL(gateway string) string { return "http://" + gateway + ":" + strconv.Itoa(Port) + "/git/" }
+func NodeGitURL(gateway string) string {
+	return "http://" + gateway + ":" + strconv.Itoa(Port) + "/git/"
+}
 
 // HTTPProbe asks url from this process (qits-4386: no container), at most
 // ProbeTimeout: ok on a 2xx, TimedOut when it did not answer in time.
@@ -226,7 +228,7 @@ func (a *Area) openState(ctx context.Context) {
 		return
 	}
 	spec := a.helpers.Removed(image, a.helpers.Name(a.writer)).Network("none").
-		Volume(a.stateVolume + ":" + OpenerTarget).Entrypoint("/bin/sh").Args("-c", OpenScript, OpenerArg0).Build()
+		Volume(a.stateVolume+":"+OpenerTarget).Entrypoint("/bin/sh").Args("-c", OpenScript, OpenerArg0).Build()
 	opened := a.help(ctx, spec, "")
 	if !opened.OK() {
 		a.log.Warn(fmt.Sprintf("system-runner could not make %s readable for its release leases, so their checkouts"+
@@ -248,7 +250,7 @@ func (a *Area) help(ctx context.Context, spec docker.HostRunSpec, file string) r
 		a.mu.Lock()
 		a.timedOutHelpers[spec.Name] = true
 		if file != "" {
-			a.writeAgain[file] = true
+			a.writeAgain[file] = LeftHelperLooks
 		}
 		a.mu.Unlock()
 	}
@@ -276,7 +278,7 @@ func (a *Area) writeIfChanged(ctx context.Context, f RoutingFile, content string
 	a.mu.Lock()
 	w := a.writtenOf(f)
 	same := w != nil && *w == content
-	again := a.writeAgain[f.File]
+	again := a.writeAgain[f.File] > 0
 	a.mu.Unlock()
 	if same && !again {
 		return true
@@ -290,7 +292,9 @@ func (a *Area) writeIfChanged(ctx context.Context, f RoutingFile, content string
 		a.log.Warn(failed)
 	} else {
 		a.mu.Lock()
-		delete(a.writeAgain, f.File)
+		if a.writeAgain[f.File]--; a.writeAgain[f.File] <= 0 {
+			delete(a.writeAgain, f.File)
+		}
 		a.mu.Unlock()
 	}
 	return same || failed == ""

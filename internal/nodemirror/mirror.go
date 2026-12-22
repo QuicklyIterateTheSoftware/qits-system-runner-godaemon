@@ -62,48 +62,50 @@ const (
 	ResetsFile       = "node-mirror-resets.json"
 	Port             = 47380
 	ImagesPort       = buildplane.ImagesPort
-	ProbeTimeout     = 5 * time.Second
-	DataDir          = "/var/lib/qits-mirror-node"
-	ArtifactsDir     = "/var/lib/qits-mirror-node-artifacts"
-	ImagesDir        = "/var/lib/qits-mirror-node-images"
-	Ready            = "/ready"
-	ReadyGit         = "/ready/git"
-	ReadyArtifacts   = "/ready/artifacts"
-	MemoryBytes      = int64(512 * 1024 * 1024)
-	WriterTarget     = "/node-git"
-	File             = "gitconfig"
-	ContentEnv       = "QITS_NODE_GITCONFIG"
-	WriterArg0       = "qits-node-gitconfig"
-	ArtifactsFile    = "artifacts.env"
-	ArtifactsEnv     = "QITS_NODE_ARTIFACTS_ENV"
-	ArtifactsArg0    = "qits-node-artifacts-env"
-	OpenerTarget     = "/state"
-	OpenerArg0       = "qits-node-git-open"
-	OpenScript       = "chmod 0755 " + OpenerTarget + "\n"
-	NodePrefix       = "QITS_NODE_"
+	// LeftHelperLooks is how many looks rewrite a file after its writer timed out.
+	LeftHelperLooks = 3
+	ProbeTimeout    = 5 * time.Second
+	DataDir         = "/var/lib/qits-mirror-node"
+	ArtifactsDir    = "/var/lib/qits-mirror-node-artifacts"
+	ImagesDir       = "/var/lib/qits-mirror-node-images"
+	Ready           = "/ready"
+	ReadyGit        = "/ready/git"
+	ReadyArtifacts  = "/ready/artifacts"
+	MemoryBytes     = int64(512 * 1024 * 1024)
+	WriterTarget    = "/node-git"
+	File            = "gitconfig"
+	ContentEnv      = "QITS_NODE_GITCONFIG"
+	WriterArg0      = "qits-node-gitconfig"
+	ArtifactsFile   = "artifacts.env"
+	ArtifactsEnv    = "QITS_NODE_ARTIFACTS_ENV"
+	ArtifactsArg0   = "qits-node-artifacts-env"
+	OpenerTarget    = "/state"
+	OpenerArg0      = "qits-node-git-open"
+	OpenScript      = "chmod 0755 " + OpenerTarget + "\n"
+	NodePrefix      = "QITS_NODE_"
 
-	EnvClientID        = "QITS_MIRROR_NODE_CLIENT_ID"
-	EnvClientSecret    = "QITS_MIRROR_NODE_CLIENT_SECRET"
-	EnvTokenURL        = "QITS_MIRROR_NODE_TOKEN_URL"
-	EnvGithostURL      = "QITS_MIRROR_NODE_GITHOST_URL"
-	EnvEventsURL       = "QITS_MIRROR_NODE_EVENTS_URL"
-	EnvProjectsURL     = "QITS_MIRROR_NODE_PROJECTS_URL"
-	EnvDataDir         = "QITS_MIRROR_NODE_DATA_DIR"
-	EnvBindAddress     = "QITS_MIRROR_NODE_BIND_ADDRESS"
-	EnvPort            = "QITS_MIRROR_NODE_PORT"
-	EnvGit             = "QITS_MIRROR_NODE_GIT"
-	EnvArtifacts       = "QITS_MIRROR_NODE_ARTIFACTS"
-	EnvRegistryURL     = "QITS_MIRROR_NODE_REGISTRY_URL"
-	EnvMirrorURL       = "QITS_MIRROR_NODE_MIRROR_URL"
-	EnvArtifactsDir    = "QITS_MIRROR_NODE_ARTIFACTS_DIR"
-	EnvGoModulePrefix  = "QITS_MIRROR_NODE_GO_MODULE_PREFIX"
-	EnvImages          = "QITS_MIRROR_NODE_IMAGES"
-	EnvImageMirrorURL  = "QITS_MIRROR_NODE_IMAGE_MIRROR_URL"
-	EnvImagesBind      = "QITS_MIRROR_NODE_IMAGES_BIND_ADDRESS"
-	EnvImagesPort      = "QITS_MIRROR_NODE_IMAGES_PORT"
-	EnvImagesDir       = "QITS_MIRROR_NODE_IMAGES_DIR"
-	LookEvery          = 15 * time.Second
-	unknownTimedOut    = "unknown (timed out)"
+	EnvClientID       = "QITS_MIRROR_NODE_CLIENT_ID"
+	EnvClientSecret   = "QITS_MIRROR_NODE_CLIENT_SECRET"
+	EnvTokenURL       = "QITS_MIRROR_NODE_TOKEN_URL"
+	EnvGithostURL     = "QITS_MIRROR_NODE_GITHOST_URL"
+	EnvEventsURL      = "QITS_MIRROR_NODE_EVENTS_URL"
+	EnvProjectsURL    = "QITS_MIRROR_NODE_PROJECTS_URL"
+	EnvDataDir        = "QITS_MIRROR_NODE_DATA_DIR"
+	EnvBindAddress    = "QITS_MIRROR_NODE_BIND_ADDRESS"
+	EnvPort           = "QITS_MIRROR_NODE_PORT"
+	EnvGit            = "QITS_MIRROR_NODE_GIT"
+	EnvArtifacts      = "QITS_MIRROR_NODE_ARTIFACTS"
+	EnvRegistryURL    = "QITS_MIRROR_NODE_REGISTRY_URL"
+	EnvMirrorURL      = "QITS_MIRROR_NODE_MIRROR_URL"
+	EnvArtifactsDir   = "QITS_MIRROR_NODE_ARTIFACTS_DIR"
+	EnvGoModulePrefix = "QITS_MIRROR_NODE_GO_MODULE_PREFIX"
+	EnvImages         = "QITS_MIRROR_NODE_IMAGES"
+	EnvImageMirrorURL = "QITS_MIRROR_NODE_IMAGE_MIRROR_URL"
+	EnvImagesBind     = "QITS_MIRROR_NODE_IMAGES_BIND_ADDRESS"
+	EnvImagesPort     = "QITS_MIRROR_NODE_IMAGES_PORT"
+	EnvImagesDir      = "QITS_MIRROR_NODE_IMAGES_DIR"
+	LookEvery         = 15 * time.Second
+	unknownTimedOut   = "unknown (timed out)"
 )
 
 var (
@@ -247,20 +249,22 @@ type Area struct {
 	converging sync.Mutex
 
 	// mu guards everything below that a lease or the check reads.
-	mu              sync.Mutex
-	config          *protocol.NodeMirror
-	resets          *protocol.NodeMirrorResets
-	acked           bool
-	built           *Desired
-	gitReach        reach
-	artifactsReach  reach
-	written         *string
-	writtenArts     *string
-	leaseArtifacts  map[string]string
-	leaseGit        string
-	stateOpen       bool
-	applied         *protocol.NodeMirrorResets
-	writeAgain      map[string]bool
+	mu             sync.Mutex
+	config         *protocol.NodeMirror
+	resets         *protocol.NodeMirrorResets
+	acked          bool
+	built          *Desired
+	gitReach       reach
+	artifactsReach reach
+	written        *string
+	writtenArts    *string
+	leaseArtifacts map[string]string
+	leaseGit       string
+	stateOpen      bool
+	applied        *protocol.NodeMirrorResets
+	// writeAgain counts the looks a file is written again after a writer that
+	// timed out, which docker may still run and which may write over a newer content.
+	writeAgain      map[string]int
 	timedOutHelpers map[string]bool
 	waited          bool
 	engine          *int
@@ -288,7 +292,7 @@ func New(env runner.Env, o Options) (*Area, error) {
 	a := &Area{env: env, log: log, docker: env.Docker, targetID: id, network: network, plane: o.Plane,
 		registry: o.Registry, helper: o.HelperImage, probe: o.Probe, helpers: o.Helpers,
 		resetsAt: filepath.Join(env.Settings.StateDir, ResetsFile), lookEvery: o.LookEvery,
-		leaseArtifacts: map[string]string{}, writeAgain: map[string]bool{}, timedOutHelpers: map[string]bool{},
+		leaseArtifacts: map[string]string{}, writeAgain: map[string]int{}, timedOutHelpers: map[string]bool{},
 		gitReach: reach{what: "git"}, artifactsReach: reach{what: "artifacts"}, stop: make(chan struct{})}
 	if a.helper == nil {
 		own := &ownImage{docker: env.Docker}
