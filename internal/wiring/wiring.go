@@ -33,12 +33,20 @@ import (
 // --- one constructor per area: the seams -------------------------------------------------------
 
 func newLeases(env runner.Env, e edge.Edge, f facts.Facts) leases.Leases {
-	_, _ = e, f // the real leases area reads resolvers from edge and memory facts from facts
-	return leases.NewStub(env)
+	l, err := leases.New(env, leases.DepsOf(e, f))
+	if err != nil {
+		env.Log.Error("system-runner cannot start its leases: " + err.Error())
+		return leases.NewStub(env)
+	}
+	return l
 }
 
-func newHousekeeping(env runner.Env, passes []runner.HousekeepingPass) housekeeping.Housekeeping {
-	return housekeeping.NewStub(env, passes)
+func newHousekeeping(env runner.Env, l leases.Leases, passes []runner.HousekeepingPass) housekeeping.Housekeeping {
+	var opts housekeeping.Options
+	if wv, ok := l.(housekeeping.WorkVolumes); ok {
+		opts.WorkVolumes = wv
+	}
+	return housekeeping.New(env, passes, opts)
 }
 
 func newBuildPlane(env runner.Env) buildplane.BuildPlane { return buildplane.NewStub(env) }
@@ -153,7 +161,7 @@ func Build(ctx context.Context, s settings.Settings, r settings.Runner, o Option
 	l := newLeases(env, e, f)
 	areas := dispatch.Areas{
 		Leases:       l,
-		Housekeeping: newHousekeeping(env, l.Passes()),
+		Housekeeping: newHousekeeping(env, l, l.Passes()),
 		BuildPlane:   newBuildPlane(env),
 		NodeMirror:   newNodeMirror(env),
 		Edge:         e,
@@ -231,3 +239,6 @@ func (l lifecycle) Halt() {
 func (l lifecycle) Decommission(ctx context.Context, teardown []runner.TeardownItem) {
 	l.su.Decommission(ctx, teardown)
 }
+
+// The leases area answers the purges' questions; a change that breaks it fails the build.
+var _ housekeeping.WorkVolumes = (*leases.Domain)(nil)
