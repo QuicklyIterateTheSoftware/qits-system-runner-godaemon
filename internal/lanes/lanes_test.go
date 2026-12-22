@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -102,5 +103,40 @@ func TestClosedLanesRefuseWork(t *testing.T) {
 	}
 	if !l.Wait(context.Background()) {
 		t.Fatal("wait")
+	}
+}
+
+// A barrier whose markers the closed lanes skip leaves no goroutine behind,
+// and one over lanes that drained still falls.
+func TestABarrierLeavesNothingWaitingOnceTheLanesClose(t *testing.T) {
+	l := New(context.Background())
+	<-l.Barrier([]string{"a", "b"})
+	<-l.Barrier(nil)
+
+	before := runtime.NumGoroutine()
+	release := make(chan struct{})
+	l.Submit("a", func(context.Context) { <-release })
+	var barriers []<-chan struct{}
+	for range 10 {
+		barriers = append(barriers, l.Barrier([]string{"a"}))
+	}
+	l.Close()
+	close(release)
+	if !l.Wait(context.Background()) {
+		t.Fatal("wait")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for runtime.NumGoroutine() > before {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d goroutines left waiting, %d before", runtime.NumGoroutine(), before)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	for _, b := range barriers {
+		select {
+		case <-b:
+			t.Fatal("a barrier fell though its marker never ran")
+		default:
+		}
 	}
 }

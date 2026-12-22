@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"runtime/debug"
 	"sync"
+	"sync/atomic"
 )
 
 type job struct {
@@ -150,17 +151,37 @@ func (l *Lanes) run(key string, j *job) {
 
 // Barrier is a channel closed once every job queued on keys now has run.
 // It does not hold the lanes: later jobs on those keys run after the barrier's
-// marker, and other keys are untouched.
+// marker, and other keys are untouched. Once the lanes are closed before
+// that, it is never closed, and nothing is left waiting on it.
 func (l *Lanes) Barrier(keys []string) <-chan struct{} {
 	done := make(chan struct{})
-	var wg sync.WaitGroup
-	for _, k := range keys {
-		wg.Add(1)
-		if !l.Submit(k, func(context.Context) { wg.Done() }) {
-			wg.Done()
+	all := make(chan struct{})
+	var left atomic.Int64
+	left.Store(int64(len(keys)) + 1)
+	mark := func() {
+		if left.Add(-1) == 0 {
+			close(all)
 		}
 	}
-	go func() { wg.Wait(); close(done) }()
+	for _, k := range keys {
+		if !l.Submit(k, func(context.Context) { mark() }) {
+			mark()
+		}
+	}
+	mark()
+	go func() {
+		select {
+		case <-all:
+			close(done)
+		case <-l.ctx.Done():
+			// a closed lane skips its queued markers: the barrier never falls
+			select {
+			case <-all:
+				close(done)
+			default:
+			}
+		}
+	}()
 	return done
 }
 
