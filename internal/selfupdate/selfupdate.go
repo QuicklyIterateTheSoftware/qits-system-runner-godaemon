@@ -77,10 +77,26 @@ type Timing struct {
 }
 
 // DefaultTiming is production's: 30 s doubling to 10 min, the watch as
-// configured, a minute for a predecessor to leave, a look every second.
+// configured, a minute for a predecessor to leave, a look every second. New
+// gives a predecessor longer when its grace is (PredecessorWaitFor).
 func DefaultTiming(successor time.Duration) Timing {
 	return Timing{FirstRetry: 30 * time.Second, MaxRetry: 10 * time.Minute, Successor: successor,
 		PredecessorWait: time.Minute, Poll: time.Second}
+}
+
+// PredecessorWaitFor is how long a successor waits for its predecessor to
+// exit on its own before docker rm -f (qits-4294 second review, N5): longer
+// than the predecessor's grace, which lets the work of its lease, work volume
+// and purge lanes finish for one docker deadline (dockerTimeout), and then
+// gives its closing and its log shipping 10 s each (wiring.Run). The Java's
+// minute cut that work on a slow docker, and a replacement cut between its
+// stop and its removal is what the replacement marks are for. A minute at
+// least; dockerTimeout 0 is the runner's 2 minutes.
+func PredecessorWaitFor(dockerTimeout time.Duration) time.Duration {
+	if dockerTimeout <= 0 {
+		dockerTimeout = 2 * time.Minute
+	}
+	return max(time.Minute, dockerTimeout+30*time.Second)
 }
 
 // Option changes what New builds.
@@ -144,6 +160,7 @@ func New(env runner.Env, quiescent func() bool, networking func(context.Context)
 	u := &Updater{env: env, docker: env.Docker, runnerID: env.Settings.RunnerID,
 		timing: DefaultTiming(env.Settings.RolloverTimeout), quiescent: quiescent, networking: networking,
 		log: env.Logger(area)}
+	u.timing.PredecessorWait = PredecessorWaitFor(env.Settings.DockerTimeout)
 	for _, o := range opts {
 		o(u)
 	}
