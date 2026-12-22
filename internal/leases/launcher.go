@@ -110,8 +110,11 @@ type Launcher struct {
 	silentSince    map[string]time.Time
 	unstarted      map[string][]string
 	found          map[string]foundContainer
-	replacing      map[string]bool
-	kept           map[string]keptPreparer
+	// replacing is the leases whose container is being replaced, each with
+	// the id of the container that goes (qits-4294 second review, N1): a mark
+	// holds for that container alone, never for the one made in its place.
+	replacing map[string]string
+	kept      map[string]keptPreparer
 
 	// marks keeps replacing across a restart (qits-4383): a container this
 	// process stopped to replace it, cut off before its removal, is not its
@@ -129,22 +132,65 @@ type Launcher struct {
 }
 
 // ReplacingFile is the state file that keeps the leases whose container is
-// being replaced, one lease id a line (qits-4383).
+// being replaced (qits-4383), one `<lease id>@<container id>` a line: the
+// container that goes (qits-4294 second review, N1). A line of a lease id
+// alone, as the runners before wrote, names no container and is dropped: it
+// could be a mark a Java runner long since finished, and honouring it would
+// remove the healthy container made in its place. The `@` keeps a runner of
+// that older format from reading these lines as lease ids: it drops them.
 const ReplacingFile = "lease-replacements"
 
-// loadReplacing takes over the marks a runner before this one left.
+// loadReplacing takes over the marks a runner before this one left: only
+// those that name the container that goes.
 func (l *Launcher) loadReplacing() {
 	text, ok := l.marks.Read()
 	if !ok || l.marks.Path == "" {
 		return
 	}
 	l.mu.Lock()
-	defer l.mu.Unlock()
-	for _, id := range strings.Fields(text) {
-		if _, err := l.names.Container(id); err == nil {
-			l.replacing[id] = true
+	dropped := 0
+	for _, line := range strings.Fields(text) {
+		leaseID, containerID, ok := strings.Cut(line, "@")
+		if _, err := l.names.Container(leaseID); err != nil || !ok || !containerIDLike(containerID) {
+			dropped++
+			continue
+		}
+		l.replacing[leaseID] = containerID
+	}
+	l.mu.Unlock()
+	if dropped > 0 {
+		l.log.Info(fmt.Sprintf("system-runner drops %d mark(s) of %s that name no container", dropped, ReplacingFile))
+		l.saveReplacing()
+	}
+}
+
+// containerIDLike reports whether s can be docker's id of a container: hex,
+// or the fakes' words, never a separator of the file.
+func containerIDLike(s string) bool {
+	if s == "" || len(s) > 128 {
+		return false
+	}
+	for _, r := range s {
+		if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' || r == '_') {
+			return false
 		}
 	}
+	return true
+}
+
+// sameContainer reports whether two of docker's ids name the same container:
+// a listing's id may be the 12-character short form of an inspect's.
+func sameContainer(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	if len(a) > len(b) {
+		a, b = b, a
+	}
+	return len(a) >= 12 && strings.HasPrefix(b, a)
 }
 
 // saveReplacing writes the marks; a failure is logged, never the lease's.
@@ -156,8 +202,8 @@ func (l *Launcher) saveReplacing() {
 	defer l.marksMu.Unlock()
 	l.mu.Lock()
 	ids := make([]string, 0, len(l.replacing))
-	for id := range l.replacing {
-		ids = append(ids, id)
+	for id, containerID := range l.replacing {
+		ids = append(ids, id+"@"+containerID)
 	}
 	l.mu.Unlock()
 	sort.Strings(ids)
@@ -248,11 +294,16 @@ func (l *Launcher) Retain(running map[string]bool) {
 			l.saveReplacing()
 		}
 	}()
-	for _, m := range []map[string]bool{l.awaitingMirror, l.retry, l.replacing} {
+	for _, m := range []map[string]bool{l.awaitingMirror, l.retry} {
 		for id := range m {
 			if !running[id] {
 				delete(m, id)
 			}
+		}
+	}
+	for id := range l.replacing {
+		if !running[id] {
+			delete(l.replacing, id)
 		}
 	}
 	for id := range l.applied {
@@ -338,11 +389,38 @@ func (l *Launcher) mountsOf(entry protocol.LeaseEntry, policy *slots.Policy, wor
 	return l.volumes.MountsHash(shape, workVolume, entry.Spec.MountPolicy)
 }
 
-// Replacing reports whether the lease's container is being replaced, so that its exit is not the lease's.
-func (l *Launcher) Replacing(leaseID string) bool {
+// Replacing reports whether the lease's container containerID is being
+// replaced, so that its exit is not the lease's. A mark of another container
+// of the lease says nothing of this one (qits-4294 second review, N1).
+func (l *Launcher) Replacing(leaseID, containerID string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.replacing[leaseID]
+	mark, ok := l.replacing[leaseID]
+	return ok && sameContainer(mark, containerID)
+}
+
+// honoursMark reports whether the lease's mark is of seen, the container
+// there now. A mark of another container (the one a runner before this one,
+// or a Java runner, has replaced since) is dropped (qits-4294 second review, N1).
+func (l *Launcher) honoursMark(leaseID string, seen containers.Seen, there bool) bool {
+	l.mu.Lock()
+	mark, marked := l.replacing[leaseID]
+	if !marked {
+		l.mu.Unlock()
+		return false
+	}
+	if there && sameContainer(mark, seen.ID) {
+		l.mu.Unlock()
+		return true
+	}
+	delete(l.replacing, leaseID)
+	l.mu.Unlock()
+	l.saveReplacing()
+	if there {
+		l.log.Info(fmt.Sprintf("system-runner drops lease %s's mark of a replacement: it was of container %s, not of %s",
+			leaseID, mark, seen.ID))
+	}
+	return false
 }
 
 // HeldShrinks is the leases whose smaller memory limit waits (qits-4348).
@@ -399,7 +477,7 @@ func (l *Launcher) setApplied(entry protocol.LeaseEntry, bytes int64) {
 // removed forgets what was kept of a lease's container that is gone.
 func (l *Launcher) removed(leaseID string) {
 	l.mu.Lock()
-	marked := l.replacing[leaseID]
+	_, marked := l.replacing[leaseID]
 	defer func() {
 		l.mu.Unlock()
 		if marked {
@@ -515,9 +593,7 @@ func (l *Launcher) run(ctx context.Context, entry protocol.LeaseEntry, images pr
 		return l.silent(leaseID, err.Error(), false)
 	}
 	mounts := l.mountsOf(entry, policy, workVolume)
-	l.mu.Lock()
-	replacing := l.replacing[leaseID]
-	l.mu.Unlock()
+	replacing := l.honoursMark(leaseID, seen, there)
 	// one that is being replaced or removed goes, even when the entry is its own again
 	if there && !replacing && !seen.Goes() && deref(entry.SpecHash) == seen.SpecHash &&
 		mounts == seen.Mounts && entry.Generation == seen.Generation {
@@ -560,10 +636,10 @@ func (l *Launcher) run(ctx context.Context, entry protocol.LeaseEntry, images pr
 		var gone string
 		replace := func() {
 			l.mu.Lock()
-			marked := l.replacing[leaseID]
-			l.replacing[leaseID] = true
+			mark, marked := l.replacing[leaseID]
+			l.replacing[leaseID] = seen.ID
 			l.mu.Unlock()
-			if !marked {
+			if !marked || mark != seen.ID {
 				l.saveReplacing()
 			}
 			settle := l.changes(leaseID)

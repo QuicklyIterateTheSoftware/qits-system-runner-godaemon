@@ -26,7 +26,18 @@ func (fx *fixture) successor() *Domain {
 	return next
 }
 
+// marks is the lease ids the state file marks, one a line; markLines is the
+// file's lines whole, each with the container that goes (second review, N1).
 func (fx *fixture) marks() string {
+	var ids []string
+	for _, line := range strings.Fields(fx.markLines()) {
+		id, _, _ := strings.Cut(line, "@")
+		ids = append(ids, id)
+	}
+	return strings.Join(ids, "\n")
+}
+
+func (fx *fixture) markLines() string {
 	b, err := os.ReadFile(filepath.Join(fx.d.env.Settings.StateDir, ReplacingFile))
 	if err != nil {
 		return ""
