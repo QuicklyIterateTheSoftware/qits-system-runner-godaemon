@@ -54,7 +54,7 @@ type Func func(argv []string) (a Answer, ok bool)
 type Fake struct {
 	mu         sync.Mutex
 	answers    map[string]Answer
-	hangs      map[string]time.Duration
+	hangs      map[string]hang
 	funcs      []Func
 	calls      [][]string
 	containers map[string]map[string]string
@@ -69,7 +69,7 @@ type Fake struct {
 func New() *Fake {
 	return &Fake{
 		answers:    map[string]Answer{},
-		hangs:      map[string]time.Duration{},
+		hangs:      map[string]hang{},
 		containers: map[string]map[string]string{},
 		images:     map[string]string{},
 		volumes:    map[string]map[string]string{},
@@ -126,13 +126,26 @@ func (f *Fake) Unanswer(key string) *Fake {
 	return f
 }
 
-// Hang makes key wait d before it answers; 0 ends the hang.
+// hang is one key's wait; ended is closed when Hang(key, 0) ends it.
+type hang struct {
+	d     time.Duration
+	ended chan struct{}
+}
+
+// Hang makes key wait d before it answers; 0 ends the hang, and a call
+// already waiting in it answers at once, as docker answering after all.
+// A new d for a key leaves the calls already waiting at the old one.
 func (f *Fake) Hang(key string, d time.Duration) *Fake {
 	f.mu.Lock()
+	if old, ok := f.hangs[key]; ok && d <= 0 {
+		close(old.ended)
+	}
 	if d <= 0 {
 		delete(f.hangs, key)
+	} else if old, ok := f.hangs[key]; ok {
+		f.hangs[key] = hang{d: d, ended: old.ended}
 	} else {
-		f.hangs[key] = d
+		f.hangs[key] = hang{d: d, ended: make(chan struct{})}
 	}
 	f.mu.Unlock()
 	return f
@@ -280,20 +293,23 @@ func (f *Fake) Run(ctx context.Context, argv []string, deadline time.Duration) d
 		obj = Safe(plain[len(plain)-1])
 	}
 	f.mu.Lock()
-	hang, hung := f.hangs[key+"+"+obj]
+	h, hung := f.hangs[key+"+"+obj]
 	if !hung {
-		hang, hung = f.hangs[key]
+		h, hung = f.hangs[key]
 	}
 	f.mu.Unlock()
 	if hung {
-		wait := hang
-		timedOut := deadline > 0 && hang >= deadline
+		wait := h.d
+		timedOut := deadline > 0 && h.d >= deadline
 		if timedOut {
 			wait = deadline
 		}
 		t := time.NewTimer(wait)
 		select {
 		case <-t.C:
+		case <-h.ended:
+			t.Stop()
+			timedOut = false
 		case <-ctx.Done():
 			t.Stop()
 			return docker.Separated{ExitCode: -1, TimedOut: true}

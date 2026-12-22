@@ -1198,13 +1198,19 @@ func TestOneLeasesSlowStartDelaysNoOtherLease(t *testing.T) {
 		<-starting
 		before := time.Now()
 		status(t, protocol.StatusOK, h.askOn(x, ask{op: protocol.ExecStart, execID: "fast", argv: []string{"true"}, workdir: h.work}))
+		took := time.Since(before)
+		// fast started under a limit nobody noted, so while it runs a held
+		// shrink rightly waits for it (TestAHeldShrinkDoesNotWaitFor...): the
+		// look comes once it ended, still while l2's START is held
+		h.awaitEnd("fast")
 		set := 0
+		before = time.Now()
 		eq(t, (*ShrinkWait)(nil), h.heldShrinkOn(x, &set))
-		if time.Since(before) > 5*time.Second {
+		eq(t, 1, set)
+		if took += time.Since(before); took > 5*time.Second {
 			t.Fatal("waited on another lease")
 		}
 		close(release1)
-		h.awaitEnd("fast")
 	})
 }
 
