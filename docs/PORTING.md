@@ -702,3 +702,32 @@ on its own lane, and memory changes and ends never wait for a making turn.
 Of 14 to 19, 15 (the purge list is a snapshot) is closed by `StillPurged`
 and 19 (a builder replaced between two image builds) by the image builds'
 single turn; the others stand.
+
+## Second review: the fixes for the lane faults (N1 to N7)
+
+A second review read the fixes above (`ccc158c`..`b4f061e`, released as
+`2026.1222.175054`) and found two faults to fix before ws-proof (N1, N2) and
+five that could follow (N3 to N7). Its seven tests are
+`internal/leases/rv2_test.go` and `internal/dispatch/rv2_test.go`
+(`TestRv2...`), kept as the review wrote them; its test for N7 is commented
+"N5" there. The one change to an existing test is the helper `marks()` in
+`leases/replacing_test.go`, which now reads the lease ids out of the new
+format of the file.
+
+| # | Fault | Fix | Tests |
+|---|---|---|---|
+| N1 | `lease-replacements` held lease ids alone, so a stale mark (Go cut off, Java finished the replacement, Go back; or a successor that read the file while its predecessor was replacing) stopped and removed the healthy container made in the marked one's place | `Launcher.replacing` maps a lease to the id of the container that goes; the file holds one `<lease id>@<container id>` a line. `loadReplacing` drops every line that names no container (the old ids-only format, read as "no mark", and the file is rewritten without them); `run` honours a mark only for the container it names (`honoursMark`, short and full ids compare by prefix, `sameContainer`) and drops it otherwise; `Domain.Look` reports a stopped container STARTING only for a mark of its own id (`Replacing(lease, container)`). So a successor's in-memory mark can never outlive the replacement its predecessor finished: the container made has another id. The `@` makes a runner of the old format drop these lines too, rather than read them as lease ids | `TestRv2AStaleMarkRemovesNoHealthyWorkspace`, `TestRv2AMarkReadDuringAReplacementRemovesNotTheNewContainer`; `leases/marks_test.go` (the format, an old-format file removes nothing and is dropped for a running and a stopped container, a mark of another container is dropped, one of its own is honoured, `sameContainer`) |
+| N2 | `Quiescent` was `Busy() == 0` over all lanes, so on a slow docker the next inventory look was always queued before the last ended, and the runner never handed over and stayed draining | `Lanes.Idle(counts)`; `Dispatcher.Quiescent` counts only the lanes that change the node (`changesNode`): `lease/`, `exec/`, `docker/`, `node/converge`, `node/work-volumes`, `node/purge`, `node/mirror`, `node/buildplane`, `signin`. `report`, `usage`, `health` and `node/warm` are not counted (`readsOnly`). A key added later counts until it is named in `readsOnly`: waiting on a lane that reads only costs a later hand-over, and only one busy all the time keeps it off; not waiting on one that changes the node would start the successor in the middle of that change | `TestRv2ASlowLookDoesNotKeepTheRunnerFromHandingOver`, `TestRv2ControlAQuickLook`; `dispatch/quiescent_test.go` (every lane key's side, a convergence under way is not quiescent), `lanes/idle_test.go` |
+| N3 | An ENDED lease converged again (every estate converges every listed lease) was reported STARTING ("being made") | `inventoryOf`: an unlisted entry whose last outcome is ENDED and whose entry is still ENDED is ENDED; the "being made" guard still holds for one whose end is converged for the first time | `TestRv2AnEndedLeaseStaysEndedWhileItIsConvergedAgain`; `dispatch/ended_test.go` |
+| N4 | `noEstate` was read when the report was built, so an estate that came during the first look let an exit read without one go out as EXITED | `listing.noEstate`, read in `look()` before the listing | `TestRv2AnEstateDuringTheFirstLookMakesNoExit` |
+| N5 | The successor removed its predecessor after one minute, while the predecessor's grace is a docker deadline (2 min) and more | `selfupdate.PredecessorWaitFor`: the docker deadline plus 30 s, a minute at least (150 s by default), set by `New` (`WithTiming` still overrides). Not done: holding the successor's lease lanes while the predecessor runs; both runners still converge for that time, as the review traced without a lost lease | `selfupdate/predecessorwait_test.go` |
+| N6 | A running kept preparer asked for a making turn before `keepsPreparer`, so with three makings under way its memory change and the check of its image waited | `run`: a running preparer of another spec goes to `keepsPreparer` before any turn; its `replace` takes the turn (`inTurn`) and reports false without one. Kept, or waiting for the turn (`preparerWaits`: STARTING `waits for its turn to be made`, it runs on and is kicked when a turn is free), it is resized | `TestRv2AKeptPreparersMemoryDoesNotWaitForATurn`, `TestRv2ControlAKeptPreparersMemoryIsSet`; `leases/keptpreparer_test.go` (`...WaitsForItsTurnAndTakesItsMemoryMeanwhile`) |
+| N7 | A kept preparer whose looks always timed out was never replaced, logged once at INFO | `execs.WhenIdle` gives each look after one that timed out twice the time (`limit.longer`, `LongerLooks` = 4: 8 s up to 128 s, docker's own deadline), so a slow docker answers one in the end and the preparer is replaced only when nothing is seen to run in it. A docker that answers no look at all is warned of once after `UnansweredWarn` (15 min) and the preparer is replaced after `UnansweredMax` (1 h) with a WARN `replaces lease <id>'s container: docker answered no look into it for 60 min`: one that answers no 2-minute exec for an hour cannot start a release step in it either, and every release request of the node waits for the new image meanwhile. A look that finds a command, or that docker answers, resets the count | `TestRv2APreparerWhoseLooksAlwaysTimeOutIsReplacedSomeDay`; `leases/keptpreparer_test.go` (a slow docker answers a longer look, a silent one is kept an hour and warned of once), `execs/longer_test.go`; finding 13's `leases/unread_test.go` unchanged |
+
+Compared with the review's proposals: N1 keeps the file rather than dropping
+it, with the container's id; N2 also counts `exec/`, `docker/`,
+`node/mirror`, `node/buildplane` and `signin`, which change the node and are
+not periodic; N7's bound is an hour of no answer, after looks that grew to
+docker's deadline. Before ws-proof the review's advice to delete
+`lease-replacements` before Go is set again is no longer needed: an old file
+is read as no marks.
