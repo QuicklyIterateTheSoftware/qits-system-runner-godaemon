@@ -70,6 +70,15 @@ type Runner struct {
 	Runtime    *session.Runtime
 	Dispatcher *dispatch.Dispatcher
 	Shipper    otlp.Shipper
+	// SlowCalls logs the docker calls over 5 s while Run runs (qits-4386).
+	SlowCalls *runner.SlowDockerCalls
+}
+
+// ExecWatchers is what the leases area implements to keep its exec watchers'
+// docker calls, open for as long as a command runs, out of the slow-call log
+// (Java: LeaseExecs.watches). Optional: without it every call is timed.
+type ExecWatchers interface {
+	Watches(pid int) bool
 }
 
 // sessionRef forwards to the runtime once it exists, so the areas built before
@@ -174,11 +183,21 @@ func Build(ctx context.Context, s settings.Settings, r settings.Runner, o Option
 		},
 	})
 	ref.rt = rt
-	return &Runner{Env: env, Runtime: rt, Dispatcher: d, Shipper: shipper}, nil
+	var quiet func(pid int) bool
+	if w, ok := l.(ExecWatchers); ok {
+		quiet = w.Watches
+	}
+	slow := runner.NewSlowDockerCalls(env.Logger("docker"), s.DockerBinary, quiet,
+		runner.SlowDockerCall, runner.SlowDockerEvery)
+	return &Runner{Env: env, Runtime: rt, Dispatcher: d, Shipper: shipper, SlowCalls: slow}, nil
 }
 
 // Run runs the session until the process should end, then stops the domain.
 func (r *Runner) Run(ctx context.Context) int {
+	if r.SlowCalls != nil {
+		r.SlowCalls.Start()
+		defer r.SlowCalls.Close()
+	}
 	code := r.Runtime.Run(ctx)
 	stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
