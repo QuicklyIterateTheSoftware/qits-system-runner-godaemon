@@ -117,6 +117,9 @@ type Runtime struct {
 	exitOnce sync.Once
 	exit     chan int
 	stop     context.CancelFunc
+	// life is the process's context (Run's), for work that must outlive one socket: the
+	// housekeeping started on the first Ack. A socket's own context ends at every reconnect.
+	life context.Context
 
 	refusals     int
 	firstRefusal time.Time
@@ -165,6 +168,7 @@ func (r *Runtime) registrationCapabilities() RegistrationCapabilities {
 func (r *Runtime) Run(parent context.Context) int {
 	ctx, cancel := context.WithCancel(parent)
 	r.stop = cancel
+	r.life = ctx
 	defer cancel()
 	reg := Registration{HTTP: r.o.HTTP, Timeout: r.o.Settings.Timing.HTTPTimeout, Log: r.log}
 	client, err := reg.Ensure(ctx, r.o.Settings, r.registrationCapabilities())
@@ -191,6 +195,15 @@ func (r *Runtime) Run(parent context.Context) int {
 		r.shutdown()
 		return exits.OK
 	}
+}
+
+// lifeContext is the process's context; Background before Run set it (tests that drive a
+// socket directly).
+func (r *Runtime) lifeContext() context.Context {
+	if r.life != nil {
+		return r.life
+	}
+	return context.Background()
 }
 
 func (r *Runtime) shutdown() {
@@ -539,7 +552,9 @@ func (r *Runtime) onAck(ctx context.Context, ack protocol.Ack) {
 			r.o.Domain.OnAck(ctx, ack, r)
 		}()
 		if first && !r.ending.Load() && r.o.Lifecycle != nil {
-			go r.o.Lifecycle.FirstAck(ctx)
+			// The process's context, not the socket's: housekeeping runs for the process's
+			// life, and a reconnect must not end it (Java: NodeLifecycle's own scheduler).
+			go r.o.Lifecycle.FirstAck(r.lifeContext())
 		}
 	}()
 }
@@ -562,6 +577,10 @@ func (r *Runtime) decommission(ctx context.Context, why string) {
 	if !r.ending.CompareAndSwap(false, true) {
 		return
 	}
+	// The host closes the socket with RUNNER_DELETED right after the Retire, which ends the
+	// socket's context; the decommission (stop the leases, tear down, leave the network) must
+	// finish regardless, as Java's stopOwnWork does. Every docker call keeps its own deadline.
+	ctx = context.WithoutCancel(ctx)
 	r.log.Warn(identity.LogName + " is decommissioned: " + why)
 	r.ledger.Drain()
 	func() {
