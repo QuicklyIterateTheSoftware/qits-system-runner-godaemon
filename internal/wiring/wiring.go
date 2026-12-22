@@ -59,9 +59,12 @@ func newSignIns(env runner.Env, registry signin.Registry) signin.SignIns {
 	return signin.New(env, signin.Options{Registry: registry})
 }
 
-func newFacts(env runner.Env) facts.Facts { return facts.NewStub(env) }
+func newFacts(env runner.Env, shipper otlp.Shipper) facts.Facts {
+	nr, _ := shipper.(facts.NodeRecorder) // the node's kernel and docker records ship with the runner's logs
+	return facts.New(env, facts.Options{Records: nr})
+}
 
-func newOtlp(env runner.Env) otlp.Shipper { return otlp.NewStub(env) }
+func newOtlp(env runner.Env) otlp.Shipper { return otlp.New(env, otlp.Options{}) }
 
 func newSelfUpdate(env runner.Env, quiescent func() bool,
 	networking func(context.Context) runner.SuccessorNetworking) selfupdate.SelfUpdate {
@@ -158,7 +161,8 @@ func Build(ctx context.Context, s settings.Settings, r settings.Runner, o Option
 		},
 	}
 	e := newEdge(env)
-	f := newFacts(env)
+	shipper := newOtlp(env)
+	f := newFacts(env, shipper)
 	// The leases pull their images with the runner's own client pair, as the self-update does.
 	registry := selfupdate.NewRegistryLogin(dockerHandle, selfupdate.StateClient(s.StateDir), env.Logger("registry"))
 	si := newSignIns(env, registry)
@@ -181,7 +185,6 @@ func Build(ctx context.Context, s settings.Settings, r settings.Runner, o Option
 		return nil, err
 	}
 	su := newSelfUpdate(env, d.Quiescent, d.SuccessorNetworking)
-	shipper := newOtlp(env)
 	host := session.ReadHostFacts()
 	if o.Host != nil {
 		host = *o.Host
@@ -250,9 +253,11 @@ var _ housekeeping.WorkVolumes = (*leases.Domain)(nil)
 // What the leases pick out of the other areas through leases.DepsOf; a change
 // that breaks one fails the build instead of silently dropping the dependency.
 var (
-	_ leases.Resolvers  = (*edge.Area)(nil)
-	_ leases.Networking = (*edge.Area)(nil)
-	_ leases.Registry   = (*selfupdate.RegistryLogin)(nil)
-	_ leases.FirstRun   = (*signin.Area)(nil)
-	_ signin.Registry   = (*selfupdate.RegistryLogin)(nil)
+	_ leases.Resolvers   = (*edge.Area)(nil)
+	_ leases.Networking  = (*edge.Area)(nil)
+	_ leases.Registry    = (*selfupdate.RegistryLogin)(nil)
+	_ leases.FirstRun    = (*signin.Area)(nil)
+	_ leases.KVMDevices  = (*facts.Area)(nil)
+	_ facts.NodeRecorder = (*otlp.Area)(nil)
+	_ signin.Registry    = (*selfupdate.RegistryLogin)(nil)
 )
