@@ -671,3 +671,24 @@ func waitFor(t *testing.T, ok func() bool) {
 	}
 	t.Fatal("not in time")
 }
+
+// SlotPolicyTest.theMountsLabelOfAReleaseLeaseGainsTheMountPolicyOnlyWhenItHasOne.
+func TestTheMountsLabelOfAReleaseLeaseGainsTheMountPolicyOnlyWhenItHasOne(t *testing.T) {
+	v := New("1a2b3c4d", settings.ExternalVolumes{})
+	work := "qits-system-runner-work-rel-qrels-rr-1-1a2b3c4d"
+	rel := Shape{Type: protocol.SlotRelease, WorkVolume: true}
+	mp := protocol.MountGitReadOnly
+	if v.MountsHash(rel, work, nil) == v.MountsHash(rel, work, &mp) {
+		t.Fatal("one whose policy came is recreated")
+	}
+	git, err := v.WorkGit("rel-qrels-rr-1")
+	if err != nil || git != "qits-system-runner-work-rel-qrels-rr-1-git-1a2b3c4d" {
+		t.Fatal(git, err)
+	}
+	if v.IsWork(git) {
+		t.Fatal("the git volume is never reported or purged as a work volume of its own")
+	}
+	if !v.IsWork(work) || !v.IsWork("qits-system-runner-work-ws-git-1a2b3c4d") {
+		t.Fatal("a workspace's is")
+	}
+}
