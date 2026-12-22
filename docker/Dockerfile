@@ -73,15 +73,12 @@ RUN binary=/out/qits-system-runner; \
 # root-equivalent whoever holds it, and a user inside the image would need the socket's group id,
 # which differs per host. The state directory is where the install script mounts the state volume.
 #
-# HEALTHCHECK: new against the Java image, which had none (qits-4294 asks for it). `health` reads
-# one file's mtime (<state dir>/heartbeat, touched on every Heartbeat sent while connected), so it
-# is cheap enough for docker to run every 30 s. Nothing in the rollover or the install script
-# gates on it; it only makes `docker ps` say whether the runner is talking to qits-system.
+# No HEALTHCHECK, as in the Java image: `qits-system-runner health` is there for whoever wants to
+# gate on it, and the install script and a successor's `docker run` carry the same container
+# contract without one.
 FROM registry.qits.${QITS_DOMAIN}/hub/library/docker:29.8.1-cli AS image
 RUN apk add --no-cache conntrack-tools
 COPY --from=build /out/qits-system-runner /usr/local/bin/qits-system-runner
 RUN mkdir -p /var/lib/qits-system-runner && chmod 700 /var/lib/qits-system-runner
-HEALTHCHECK --interval=30s --timeout=5s --start-period=120s --retries=3 \
-  CMD ["/usr/local/bin/qits-system-runner", "health"]
 ENTRYPOINT ["/usr/local/bin/qits-system-runner"]
 CMD []

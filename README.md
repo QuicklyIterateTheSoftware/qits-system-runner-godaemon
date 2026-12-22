@@ -79,8 +79,8 @@ is the contract: the docker socket, the state volume
 `qits-system-runner-state-<id8>` at `/var/lib/qits-system-runner` (holding
 `client.json`, `node-volumes.json`, `heartbeat`), `/sys/fs/cgroup` at
 `/qits/host-cgroup`, and `QITS_SYSTEM_RUNNER_{ID,SLOTS,URL,REGISTRATION_TOKEN}`
-plus tuning. `qits-system-runner health` answers the image's HEALTHCHECK from
-the heartbeat file.
+plus tuning. `qits-system-runner health` answers from the heartbeat file, for
+whoever wants to gate on it; the image has no HEALTHCHECK, as the Java one had none.
 
 Exit codes: 0 orderly (retired, decommissioned, credentials revoked),
 2 misconfigured, 3 qits-system unreachable at registration, 4 capability
