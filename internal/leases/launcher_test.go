@@ -8,6 +8,7 @@ import (
 	"qits.wohlben.eu/qits-system-golib/protocol"
 
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/identity"
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/fakedocker"
 )
 
 // Ports of EstateReconcileTest's lease cases (leases and the dispatcher's
@@ -52,4 +53,53 @@ func TestAnEstateStartsAnAbsentWorkspaceLeaseUnderItsPolicyWithItsVolumesMadeLab
 		t.Fatalf("%+v", got)
 	}
 	_ = identity.OwnerLabel
+}
+
+// A dropped lease goes with every container of this runner carrying its
+// label, whatever its name, a running one stopped first; another runner's
+// container of the same lease, and another lease's, stay. Java:
+// SystemRunnerDomain.removeOutside.
+func TestARemovedLeaseTakesEveryContainerCarryingItsLabel(t *testing.T) {
+	fx := newFixture(t)
+	fx.node.image(wsImage)
+	if o := fx.converge(workspace(l1, h1)); !o.Running {
+		t.Fatalf("%+v", o)
+	}
+	odd := fx.node.put(&ctr{name: "qits-system-runner-lease-" + l1 + "-old", id: "0dd0dd0dd0dd0000", status: "running",
+		image: wsImage, labels: map[string]string{identity.OwnerLabel(): target, identity.WorkLabel(): l1}})
+	foreign := fx.node.put(&ctr{name: "someone-elses", id: "f0f0f0f0f0f00000", status: "running", image: wsImage,
+		labels: map[string]string{identity.OwnerLabel(): "r2", identity.WorkLabel(): l1}})
+	other := fx.node.put(&ctr{name: "other-lease", id: "0e0e0e0e0e0e0000", status: "running", image: wsImage,
+		labels: map[string]string{identity.OwnerLabel(): target, identity.WorkLabel(): l2}})
+
+	if o := fx.d.Remove(t.Context(), l1); o.State != protocol.LeaseEnded {
+		t.Fatalf("%+v", o)
+	}
+	if fx.node.get(lease(l1)) != nil || fx.node.find(odd.id) != nil {
+		t.Fatal("a container of the removed lease is left")
+	}
+	if !fx.stoppedBeforeRemoved(odd.id) {
+		t.Fatalf("the running container was not stopped first: %v", fx.fake.Calls())
+	}
+	if fx.node.find(foreign.id) == nil || fx.node.find(other.id) == nil {
+		t.Fatal("another runner's or another lease's container went")
+	}
+}
+
+// stoppedBeforeRemoved reports a stop of id before its rm.
+func (fx *fixture) stoppedBeforeRemoved(id string) bool {
+	stopped := false
+	for _, c := range fx.fake.Calls() {
+		c = fakedocker.WithoutConfig(c)
+		if len(c) == 0 || c[len(c)-1] != id {
+			continue
+		}
+		switch c[0] {
+		case "stop":
+			stopped = true
+		case "rm":
+			return stopped
+		}
+	}
+	return false
 }

@@ -666,8 +666,10 @@ func (l *Launcher) bound(ctx context.Context, entry protocol.LeaseEntry) bool {
 		l.releaseWork.Binds(ctx)
 }
 
-// End stops and removes the lease's container, if there is one: the lease is
-// over. Never ENDED before docker said it is gone.
+// End stops and removes the lease's container, if there is one, and every
+// other container of this runner carrying the lease's label: the lease is
+// over. Never ENDED before docker said they are gone. Java: LeaseLauncher.end,
+// and removeOutside's removal of every container of the lease.
 func (l *Launcher) End(ctx context.Context, leaseID string) Outcome {
 	name, err := l.names.Container(leaseID)
 	if err != nil {
@@ -675,19 +677,37 @@ func (l *Launcher) End(ctx context.Context, leaseID string) Outcome {
 		return of(protocol.LeaseEnded)
 	}
 	_, there, err := l.containers.Inspect(ctx, name)
-	if err == nil && !there {
-		l.removed(leaseID)
-		return of(protocol.LeaseEnded)
-	}
 	if err != nil {
 		// it goes whatever its state is: waiting for that would keep its memory, which nobody counts
 		l.log.Debug(fmt.Sprintf("system-runner ends lease %s without a look at it: %s", leaseID, err.Error()))
 	}
-	if gone := l.stopAndRemove(ctx, l.docker.Driver, name, l.docker.Deadline); gone != "" {
+	if err != nil || there {
+		if gone := l.stopAndRemove(ctx, l.docker.Driver, name, l.docker.Deadline); gone != "" {
+			return l.silent(leaseID, gone, false)
+		}
+	}
+	if gone := l.endLabelled(ctx, leaseID); gone != "" {
 		return l.silent(leaseID, gone, false)
 	}
 	l.removed(leaseID)
 	return of(protocol.LeaseEnded)
+}
+
+// endLabelled stops and removes every container of this runner that carries
+// leaseID's label, whatever its name: one a Java runner or an earlier version
+// made under another. "" when none is left.
+func (l *Launcher) endLabelled(ctx context.Context, leaseID string) string {
+	ids, err := l.containers.Of(ctx, leaseID)
+	if err != nil {
+		return "docker did not list the containers of lease " + leaseID + ": " + names.Brief(err.Error())
+	}
+	for _, id := range ids {
+		if gone := l.stopAndRemove(ctx, l.docker.Driver, id, l.docker.Deadline); gone != "" {
+			return gone
+		}
+		l.log.Info(fmt.Sprintf("system-runner removed container %s of lease %s, which is over", id, leaseID))
+	}
+	return ""
 }
 
 // takeOver stops and removes the retired runner's container when it is there,
