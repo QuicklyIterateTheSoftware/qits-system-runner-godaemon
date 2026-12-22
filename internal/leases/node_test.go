@@ -638,3 +638,67 @@ func await(t *testing.T, what string, ok func() bool) {
 		time.Sleep(5 * time.Millisecond)
 	}
 }
+
+const noDocker = "Cannot connect to the Docker daemon at unix:///var/run/docker.sock."
+
+func withDeadline(d time.Duration) option {
+	return func(e *runner.Env, _ *Deps, _ *Seams) { e.Docker.Deadline = d }
+}
+
+// plane is the suite's build plane: up, its image on the node.
+type plane struct {
+	mu        sync.Mutex
+	up        string
+	present   bool
+	connected []string
+}
+
+func (p *plane) LeaseNetwork() (string, string) {
+	return "qits-system-runner-build-r1", "tcp://buildkitd:1234"
+}
+func (p *plane) BuilderImage() string                     { return "moby/buildkit:v0.1" }
+func (p *plane) BuilderImagePresent(context.Context) bool { return p.present }
+func (p *plane) PullBuilderImage(context.Context) string  { return "" }
+func (p *plane) EnsureBuilder(context.Context) string     { return p.up }
+func (p *plane) RegistryToml() string                     { return "" }
+func (p *plane) ConnectBuilder(_ context.Context, c string) string {
+	p.mu.Lock()
+	p.connected = append(p.connected, c)
+	p.mu.Unlock()
+	return ""
+}
+
+func withPlane(p *plane) option { return withDeps(func(d *Deps) { d.BuildPlane = p }) }
+
+func imageBuild(id, hash string) protocol.LeaseEntry {
+	e := env()
+	e[protocol.EnvImageBuildGitURL] = "https://githost.example/git/p/qits-x-service"
+	e[protocol.EnvImageBuildGitSHA] = "0123456789abcdef0123456789abcdef01234567"
+	e[protocol.EnvImageBuildGitToken] = "tok"
+	s := spec(releaseImage)
+	s.Env, s.User = e, str("1001")
+	return protocol.LeaseEntry{LeaseID: id, SlotType: protocol.SlotImageBuild, Desired: protocol.DesiredRunning,
+		Spec: s, SpecHash: str(hash), Repository: &protocol.LeaseRepository{ProjectID: "p", Name: "qits-x-service"},
+		ImageBuild: &protocol.ImageBuild{Context: str("."), DockerfileDir: str("docker"), Dockerfile: str("Dockerfile"),
+			Image: str("registry.example:5000/qits/x:1"), Push: true}}
+}
+
+func noVolumeMounts() string {
+	return volumes.New(target, settings.ExternalVolumes{}).MountsHash(volumes.Shape{Type: protocol.SlotImageBuild}, "", nil)
+}
+
+func pipeline(id, hash, memory string) protocol.LeaseEntry {
+	return protocol.LeaseEntry{LeaseID: id, SlotType: protocol.SlotRelease, Desired: protocol.DesiredRunning,
+		Spec:     &protocol.LeaseSpec{Image: releaseImage, Env: env(), User: str("1001"), Limits: protocol.Limits{Memory: str("1g")}},
+		SpecHash: str(hash), WorkVolume: str(rr), Memory: str(memory)}
+}
+
+// noPreparerRan is the suite's default node: no release work volume.
+func (fx *fixture) touched(verb, name string) bool {
+	for _, c := range fx.fake.CallsOf(verb) {
+		if slices.Contains(c, name) {
+			return true
+		}
+	}
+	return false
+}
