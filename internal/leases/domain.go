@@ -148,7 +148,7 @@ func NewWith(env runner.Env, deps Deps, seams Seams) (*Domain, error) {
 		deps: deps, shrink: d.execs, probeImage: d.probeImage, now: env.Clock, log: log, quick: d.quickRetry,
 		awaitingMirror: map[string]bool{}, applied: map[string]appliedMemory{}, held: map[string]heldShrink{},
 		retry: map[string]bool{}, silentSince: map[string]time.Time{}, unstarted: map[string][]string{},
-		found: map[string]foundContainer{}, replacing: map[string]bool{}}
+		found: map[string]foundContainer{}, replacing: map[string]bool{}, kept: map[string]keptPreparer{}}
 	if !seams.NoTicker {
 		d.wg.Add(1)
 		go d.tick()
@@ -529,7 +529,8 @@ func (d *Domain) Exec(ctx context.Context, request protocol.Exec) protocol.ExecR
 }
 
 // exited pushes an exec-exited frame when a started command finishes; dropped
-// while offline. A memory shrink that waited for the command is tried again.
+// while offline. A memory shrink that waited for the command is tried again,
+// and a preparer that is to be replaced once nothing runs in it (qits-4734).
 func (d *Domain) exited(leaseID string, report protocol.ExecReport) {
 	if d.closed.Load() {
 		return
@@ -542,7 +543,9 @@ func (d *Domain) exited(leaseID string, report protocol.ExecReport) {
 		}
 		cancel()
 	}
-	if d.launcher.RetryShrink(leaseID) && d.env.Kick != nil {
+	// a held shrink, and a preparer to be replaced once nothing runs in it (qits-4734), are tried again
+	retry := d.launcher.RetryShrink(leaseID)
+	if (retry || d.launcher.Kept(leaseID)) && d.env.Kick != nil {
 		d.env.Kick(runner.LeaseID(leaseID))
 	}
 }

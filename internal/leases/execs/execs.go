@@ -864,6 +864,34 @@ func (e *Execs) Set(leaseID string, look Look, set func()) *ShrinkWait {
 	return nil
 }
 
+// WhenIdle runs act while no command runs in container and none starts in it,
+// else answers why not (qits-4734): ByWork when a command runs or starts, not
+// so when the look failed. A START that comes meanwhile waits, as for a held
+// shrink. Only this lease's limit is held, and only around act.
+func (e *Execs) WhenIdle(ctx context.Context, leaseID, container string, act func()) *ShrinkWait {
+	l := e.limitOf(leaseID)
+	starts := l.startsNow()
+	if l.backedOff(e.d.Now()) {
+		return &ShrinkWait{Why: "the last look into it timed out"}
+	}
+	f := e.read(ctx, l, leaseID, container)
+	if f.unread != nil {
+		return &ShrinkWait{Why: "what runs in it could not be read: " + *f.unread}
+	}
+	if len(f.runs) > 0 {
+		return &ShrinkWait{Why: "exec " + f.runs[0].id + " runs in it", ByWork: true}
+	}
+	if !l.lock.TryLock() {
+		return &ShrinkWait{Why: "a command starts in it", ByWork: true}
+	}
+	defer l.lock.Unlock()
+	if l.startsNow() != starts {
+		return &ShrinkWait{Why: "a command started in it", ByWork: true}
+	}
+	act()
+	return nil
+}
+
 type run struct {
 	id    string
 	under *int64

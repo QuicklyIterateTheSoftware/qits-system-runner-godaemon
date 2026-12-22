@@ -1239,3 +1239,47 @@ func TestAWatchersDockerExecIsKnownByItsPidWhileItsCommandRuns(t *testing.T) {
 		h.cancel("w-long")
 	})
 }
+
+// ---- the old preparer replaced once nothing runs in it (qits-4734) ----
+
+func TestAnIdleActRunsOnlyWhileNoCommandRunsOrStartsInTheContainer(t *testing.T) {
+	shells(t, func(t *testing.T, h *harness) {
+		starting, started := make(chan struct{}), make(chan struct{})
+		var once sync.Once
+		slow := h.newExecs(filepath.Join(h.dir, "docker"), func(d *Deps) {
+			d.RunStdin = func(context.Context, []string, string, time.Duration) runner.DockerResult {
+				once.Do(func() { close(starting) })
+				<-started
+				return runner.DockerResult{}
+			}
+		})
+		acts := 0
+		act := func() { acts++ }
+		done := make(chan protocol.ExecResult, 1)
+		go func() {
+			done <- h.askOn(slow, ask{op: protocol.ExecStart, execID: "s1", argv: []string{"true"}})
+		}()
+		<-starting
+		eq(t, &ShrinkWait{Why: "a command starts in it", ByWork: true}, slow.WhenIdle(context.Background(), l1, "c1", act))
+		close(started)
+		status(t, protocol.StatusOK, <-done)
+		eq(t, (*ShrinkWait)(nil), slow.WhenIdle(context.Background(), l1, "c1", act))
+		eq(t, 1, acts)
+
+		gofile := filepath.Join(h.dir, "go")
+		h.start("long", nil, "sh", "-c", "while [ ! -f \"$1\" ]; do sleep 0.05; done", "x", gofile)
+		h.await(func() bool { return exists(h.ed("long") + "/pid") })
+		eq(t, &ShrinkWait{Why: "exec long runs in it", ByWork: true}, h.execs.WhenIdle(context.Background(), l1, "c1", act))
+		h.writeFile(gofile, "")
+		h.awaitEnd("long")
+		eq(t, (*ShrinkWait)(nil), h.execs.WhenIdle(context.Background(), l1, "c1", act))
+		eq(t, 2, acts)
+
+		h.writeFile(h.fail, "")
+		if w := h.execs.WhenIdle(context.Background(), l1, "c1", act); w == nil || w.ByWork ||
+			!strings.Contains(w.Why, "what runs in it could not be read") {
+			t.Fatal(w)
+		}
+		eq(t, 2, acts)
+	})
+}
