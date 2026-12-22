@@ -55,7 +55,9 @@ func newNodeMirror(env runner.Env) nodemirror.NodeMirror { return nodemirror.New
 
 func newEdge(env runner.Env) edge.Edge { return edge.New(env, edge.Options{}) }
 
-func newSignIns(env runner.Env) signin.SignIns { return signin.NewStub(env) }
+func newSignIns(env runner.Env, registry signin.Registry) signin.SignIns {
+	return signin.New(env, signin.Options{Registry: registry})
+}
 
 func newFacts(env runner.Env) facts.Facts { return facts.NewStub(env) }
 
@@ -159,14 +161,15 @@ func Build(ctx context.Context, s settings.Settings, r settings.Runner, o Option
 	f := newFacts(env)
 	// The leases pull their images with the runner's own client pair, as the self-update does.
 	registry := selfupdate.NewRegistryLogin(dockerHandle, selfupdate.StateClient(s.StateDir), env.Logger("registry"))
-	l := newLeases(env, e, f, registry)
+	si := newSignIns(env, registry)
+	l := newLeases(env, e, f, registry, si) // FirstRun comes from the sign-ins
 	areas := dispatch.Areas{
 		Leases:       l,
 		Housekeeping: newHousekeeping(env, l, l.Passes()),
 		BuildPlane:   newBuildPlane(env),
 		NodeMirror:   newNodeMirror(env),
 		Edge:         e,
-		SignIns:      newSignIns(env),
+		SignIns:      si,
 		Facts:        f,
 	}
 	timing := dispatch.DefaultTiming()
@@ -250,4 +253,6 @@ var (
 	_ leases.Resolvers  = (*edge.Area)(nil)
 	_ leases.Networking = (*edge.Area)(nil)
 	_ leases.Registry   = (*selfupdate.RegistryLogin)(nil)
+	_ leases.FirstRun   = (*signin.Area)(nil)
+	_ signin.Registry   = (*selfupdate.RegistryLogin)(nil)
 )
