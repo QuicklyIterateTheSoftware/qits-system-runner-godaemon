@@ -1,0 +1,632 @@
+# RELEASE plain mirror-off
+docker
+create
+--init
+--name
+qits-system-runner-lease-l1-1a2b3c4d
+--network
+qits-system-runner-leases-1a2b3c4d
+--user
+1001
+--label
+qits.system.runner.spec-hash=h1
+--security-opt=no-new-privileges
+--cap-drop=ALL
+--memory
+4g
+--memory-swap
+8g
+--pids-limit
+512
+--cpus
+2
+--oom-score-adj
+800
+-v
+qits-system-runner-work-x-1a2b3c4d:/workspace
+-e
+QITS_RELEASE_STEP=echo step
+-e
+QITS_TOKEN=qits_tok_X
+-e
+TZ=UTC
+--entrypoint
+/bin/sh
+registry.qits.example.eu/qits/build-images/ci-slot:1
+-c
+cd /workspace || exit
+exec 2>&1
+if command -v bash >/dev/null 2>&1; then exec bash -c "$QITS_RELEASE_STEP"; fi
+exec sh -c "$QITS_RELEASE_STEP"
+
+# networks [qits-system-runner-leases-1a2b3c4d]
+
+# RELEASE plain mirror-artifacts
+docker
+create
+--init
+--name
+qits-system-runner-lease-l1-1a2b3c4d
+--network
+qits-system-runner-leases-1a2b3c4d
+--user
+1001
+--label
+qits.system.runner.spec-hash=h1
+--security-opt=no-new-privileges
+--cap-drop=ALL
+--memory
+4g
+--memory-swap
+8g
+--pids-limit
+512
+--cpus
+2
+--oom-score-adj
+800
+-v
+qits-system-runner-work-x-1a2b3c4d:/workspace
+-e
+QITS_RELEASE_STEP=echo step
+-e
+QITS_TOKEN=qits_tok_X
+-e
+TZ=UTC
+--entrypoint
+/bin/sh
+registry.qits.example.eu/qits/build-images/ci-slot:1
+-c
+cd /workspace || exit
+exec 2>&1
+if command -v bash >/dev/null 2>&1; then exec bash -c "$QITS_RELEASE_STEP"; fi
+exec sh -c "$QITS_RELEASE_STEP"
+
+# networks [qits-system-runner-leases-1a2b3c4d]
+
+# RELEASE plain mirror-git
+docker
+create
+--init
+--name
+qits-system-runner-lease-l1-1a2b3c4d
+--network
+qits-system-runner-leases-1a2b3c4d
+--user
+1001
+--label
+qits.system.runner.spec-hash=h1
+--security-opt=no-new-privileges
+--cap-drop=ALL
+--memory
+4g
+--memory-swap
+8g
+--pids-limit
+512
+--cpus
+2
+--oom-score-adj
+800
+-v
+qits-system-runner-work-x-1a2b3c4d:/workspace
+-e
+QITS_NODE_GIT_URL=http://172.30.0.1:47380/git/
+-e
+QITS_RELEASE_STEP=echo step
+-e
+QITS_TOKEN=qits_tok_X
+-e
+TZ=UTC
+--entrypoint
+/bin/sh
+registry.qits.example.eu/qits/build-images/ci-slot:1
+-c
+cd /workspace || exit
+exec 2>&1
+if command -v bash >/dev/null 2>&1; then exec bash -c "$QITS_RELEASE_STEP"; fi
+exec sh -c "$QITS_RELEASE_STEP"
+
+# networks [qits-system-runner-leases-1a2b3c4d]
+
+# RELEASE plain mirror-artifacts-and-git
+docker
+create
+--init
+--name
+qits-system-runner-lease-l1-1a2b3c4d
+--network
+qits-system-runner-leases-1a2b3c4d
+--user
+1001
+--label
+qits.system.runner.spec-hash=h1
+--security-opt=no-new-privileges
+--cap-drop=ALL
+--memory
+4g
+--memory-swap
+8g
+--pids-limit
+512
+--cpus
+2
+--oom-score-adj
+800
+-v
+qits-system-runner-work-x-1a2b3c4d:/workspace
+-e
+QITS_NODE_GIT_URL=http://172.30.0.1:47380/git/
+-e
+QITS_RELEASE_STEP=echo step
+-e
+QITS_TOKEN=qits_tok_X
+-e
+TZ=UTC
+--entrypoint
+/bin/sh
+registry.qits.example.eu/qits/build-images/ci-slot:1
+-c
+cd /workspace || exit
+exec 2>&1
+if command -v bash >/dev/null 2>&1; then exec bash -c "$QITS_RELEASE_STEP"; fi
+exec sh -c "$QITS_RELEASE_STEP"
+
+# networks [qits-system-runner-leases-1a2b3c4d]
+
+# RELEASE platform-addresses mirror-off
+docker
+create
+--init
+--name
+qits-system-runner-lease-l1-1a2b3c4d
+--network
+qits-system-runner-leases-1a2b3c4d
+--user
+1001
+--label
+qits.system.runner.spec-hash=h1
+--security-opt=no-new-privileges
+--cap-drop=ALL
+--memory
+4g
+--memory-swap
+8g
+--pids-limit
+512
+--cpus
+2
+--oom-score-adj
+800
+-v
+qits-system-runner-work-x-1a2b3c4d:/workspace
+-e
+GONOSUMDB=qits.example.eu
+-e
+GOPROXY=https://registry.qits.example.eu/artifacts/go/go,https://registry.qits.example.eu/artifacts/go/golang,off
+-e
+QITS_MAVEN_CENTRAL_URL=https://registry.qits.example.eu/artifacts/maven/central
+-e
+QITS_MAVEN_REPOSITORY_URL=https://registry.qits.example.eu/artifacts/maven/maven
+-e
+QITS_NPM_PROXY_URL=https://registry.qits.example.eu/artifacts/npm/npmjs/
+-e
+QITS_NPM_REGISTRY_URL=https://registry.qits.example.eu/artifacts/npm/npm/
+-e
+QITS_RELEASE_STEP=echo step
+-e
+QITS_TOKEN=qits_tok_X
+-e
+TZ=UTC
+--entrypoint
+/bin/sh
+registry.qits.example.eu/qits/build-images/ci-slot:1
+-c
+cd /workspace || exit
+exec 2>&1
+if command -v bash >/dev/null 2>&1; then exec bash -c "$QITS_RELEASE_STEP"; fi
+exec sh -c "$QITS_RELEASE_STEP"
+
+# networks [qits-system-runner-leases-1a2b3c4d]
+
+# RELEASE platform-addresses mirror-artifacts
+docker
+create
+--init
+--name
+qits-system-runner-lease-l1-1a2b3c4d
+--network
+qits-system-runner-leases-1a2b3c4d
+--user
+1001
+--label
+qits.system.runner.spec-hash=h1
+--security-opt=no-new-privileges
+--cap-drop=ALL
+--memory
+4g
+--memory-swap
+8g
+--pids-limit
+512
+--cpus
+2
+--oom-score-adj
+800
+-v
+qits-system-runner-work-x-1a2b3c4d:/workspace
+-e
+GONOSUMDB=qits.example.eu
+-e
+GOPROXY=http://172.30.0.1:47380/artifacts/registry/artifacts/go/go,http://172.30.0.1:47380/artifacts/registry/artifacts/go/golang,off
+-e
+QITS_MAVEN_CENTRAL_URL=http://172.30.0.1:47380/artifacts/registry/artifacts/maven/central
+-e
+QITS_MAVEN_REPOSITORY_URL=http://172.30.0.1:47380/artifacts/registry/artifacts/maven/maven
+-e
+QITS_NODE_GOPROXY=http://172.30.0.1:47380/artifacts/registry/artifacts/go/go,http://172.30.0.1:47380/artifacts/registry/artifacts/go/golang,off
+-e
+QITS_NPM_PROXY_URL=http://172.30.0.1:47380/artifacts/registry/artifacts/npm/npmjs/
+-e
+QITS_NPM_REGISTRY_URL=http://172.30.0.1:47380/artifacts/registry/artifacts/npm/npm/
+-e
+QITS_RELEASE_STEP=echo step
+-e
+QITS_TOKEN=qits_tok_X
+-e
+TZ=UTC
+--entrypoint
+/bin/sh
+registry.qits.example.eu/qits/build-images/ci-slot:1
+-c
+cd /workspace || exit
+exec 2>&1
+if command -v bash >/dev/null 2>&1; then exec bash -c "$QITS_RELEASE_STEP"; fi
+exec sh -c "$QITS_RELEASE_STEP"
+
+# networks [qits-system-runner-leases-1a2b3c4d]
+
+# RELEASE platform-addresses mirror-git
+docker
+create
+--init
+--name
+qits-system-runner-lease-l1-1a2b3c4d
+--network
+qits-system-runner-leases-1a2b3c4d
+--user
+1001
+--label
+qits.system.runner.spec-hash=h1
+--security-opt=no-new-privileges
+--cap-drop=ALL
+--memory
+4g
+--memory-swap
+8g
+--pids-limit
+512
+--cpus
+2
+--oom-score-adj
+800
+-v
+qits-system-runner-work-x-1a2b3c4d:/workspace
+-e
+GONOSUMDB=qits.example.eu
+-e
+GOPROXY=https://registry.qits.example.eu/artifacts/go/go,https://registry.qits.example.eu/artifacts/go/golang,off
+-e
+QITS_MAVEN_CENTRAL_URL=https://registry.qits.example.eu/artifacts/maven/central
+-e
+QITS_MAVEN_REPOSITORY_URL=https://registry.qits.example.eu/artifacts/maven/maven
+-e
+QITS_NODE_GIT_URL=http://172.30.0.1:47380/git/
+-e
+QITS_NPM_PROXY_URL=https://registry.qits.example.eu/artifacts/npm/npmjs/
+-e
+QITS_NPM_REGISTRY_URL=https://registry.qits.example.eu/artifacts/npm/npm/
+-e
+QITS_RELEASE_STEP=echo step
+-e
+QITS_TOKEN=qits_tok_X
+-e
+TZ=UTC
+--entrypoint
+/bin/sh
+registry.qits.example.eu/qits/build-images/ci-slot:1
+-c
+cd /workspace || exit
+exec 2>&1
+if command -v bash >/dev/null 2>&1; then exec bash -c "$QITS_RELEASE_STEP"; fi
+exec sh -c "$QITS_RELEASE_STEP"
+
+# networks [qits-system-runner-leases-1a2b3c4d]
+
+# RELEASE platform-addresses mirror-artifacts-and-git
+docker
+create
+--init
+--name
+qits-system-runner-lease-l1-1a2b3c4d
+--network
+qits-system-runner-leases-1a2b3c4d
+--user
+1001
+--label
+qits.system.runner.spec-hash=h1
+--security-opt=no-new-privileges
+--cap-drop=ALL
+--memory
+4g
+--memory-swap
+8g
+--pids-limit
+512
+--cpus
+2
+--oom-score-adj
+800
+-v
+qits-system-runner-work-x-1a2b3c4d:/workspace
+-e
+GONOSUMDB=qits.example.eu
+-e
+GOPROXY=http://172.30.0.1:47380/artifacts/registry/artifacts/go/go,http://172.30.0.1:47380/artifacts/registry/artifacts/go/golang,off
+-e
+QITS_MAVEN_CENTRAL_URL=http://172.30.0.1:47380/artifacts/registry/artifacts/maven/central
+-e
+QITS_MAVEN_REPOSITORY_URL=http://172.30.0.1:47380/artifacts/registry/artifacts/maven/maven
+-e
+QITS_NODE_GIT_URL=http://172.30.0.1:47380/git/
+-e
+QITS_NODE_GOPROXY=http://172.30.0.1:47380/artifacts/registry/artifacts/go/go,http://172.30.0.1:47380/artifacts/registry/artifacts/go/golang,off
+-e
+QITS_NPM_PROXY_URL=http://172.30.0.1:47380/artifacts/registry/artifacts/npm/npmjs/
+-e
+QITS_NPM_REGISTRY_URL=http://172.30.0.1:47380/artifacts/registry/artifacts/npm/npm/
+-e
+QITS_RELEASE_STEP=echo step
+-e
+QITS_TOKEN=qits_tok_X
+-e
+TZ=UTC
+--entrypoint
+/bin/sh
+registry.qits.example.eu/qits/build-images/ci-slot:1
+-c
+cd /workspace || exit
+exec 2>&1
+if command -v bash >/dev/null 2>&1; then exec bash -c "$QITS_RELEASE_STEP"; fi
+exec sh -c "$QITS_RELEASE_STEP"
+
+# networks [qits-system-runner-leases-1a2b3c4d]
+
+# RELEASE forged-node-values mirror-off
+docker
+create
+--init
+--name
+qits-system-runner-lease-l1-1a2b3c4d
+--network
+qits-system-runner-leases-1a2b3c4d
+--user
+1001
+--label
+qits.system.runner.spec-hash=h1
+--security-opt=no-new-privileges
+--cap-drop=ALL
+--memory
+4g
+--memory-swap
+8g
+--pids-limit
+512
+--cpus
+2
+--oom-score-adj
+800
+-v
+qits-system-runner-work-x-1a2b3c4d:/workspace
+-e
+GONOSUMDB=qits.example.eu
+-e
+GOPROXY=https://registry.qits.example.eu/artifacts/go/go,https://registry.qits.example.eu/artifacts/go/golang,off
+-e
+QITS_MAVEN_CENTRAL_URL=https://registry.qits.example.eu/artifacts/maven/central
+-e
+QITS_MAVEN_REPOSITORY_URL=https://registry.qits.example.eu/artifacts/maven/maven
+-e
+QITS_NPM_PROXY_URL=https://registry.qits.example.eu/artifacts/npm/npmjs/
+-e
+QITS_NPM_REGISTRY_URL=https://registry.qits.example.eu/artifacts/npm/npm/
+-e
+QITS_RELEASE_STEP=echo step
+-e
+QITS_TOKEN=qits_tok_X
+-e
+TZ=UTC
+--entrypoint
+/bin/sh
+registry.qits.example.eu/qits/build-images/ci-slot:1
+-c
+cd /workspace || exit
+exec 2>&1
+if command -v bash >/dev/null 2>&1; then exec bash -c "$QITS_RELEASE_STEP"; fi
+exec sh -c "$QITS_RELEASE_STEP"
+
+# networks [qits-system-runner-leases-1a2b3c4d]
+
+# RELEASE forged-node-values mirror-artifacts
+docker
+create
+--init
+--name
+qits-system-runner-lease-l1-1a2b3c4d
+--network
+qits-system-runner-leases-1a2b3c4d
+--user
+1001
+--label
+qits.system.runner.spec-hash=h1
+--security-opt=no-new-privileges
+--cap-drop=ALL
+--memory
+4g
+--memory-swap
+8g
+--pids-limit
+512
+--cpus
+2
+--oom-score-adj
+800
+-v
+qits-system-runner-work-x-1a2b3c4d:/workspace
+-e
+GONOSUMDB=qits.example.eu
+-e
+GOPROXY=http://172.30.0.1:47380/artifacts/registry/artifacts/go/go,http://172.30.0.1:47380/artifacts/registry/artifacts/go/golang,off
+-e
+QITS_MAVEN_CENTRAL_URL=http://172.30.0.1:47380/artifacts/registry/artifacts/maven/central
+-e
+QITS_MAVEN_REPOSITORY_URL=http://172.30.0.1:47380/artifacts/registry/artifacts/maven/maven
+-e
+QITS_NODE_GOPROXY=http://172.30.0.1:47380/artifacts/registry/artifacts/go/go,http://172.30.0.1:47380/artifacts/registry/artifacts/go/golang,off
+-e
+QITS_NPM_PROXY_URL=http://172.30.0.1:47380/artifacts/registry/artifacts/npm/npmjs/
+-e
+QITS_NPM_REGISTRY_URL=http://172.30.0.1:47380/artifacts/registry/artifacts/npm/npm/
+-e
+QITS_RELEASE_STEP=echo step
+-e
+QITS_TOKEN=qits_tok_X
+-e
+TZ=UTC
+--entrypoint
+/bin/sh
+registry.qits.example.eu/qits/build-images/ci-slot:1
+-c
+cd /workspace || exit
+exec 2>&1
+if command -v bash >/dev/null 2>&1; then exec bash -c "$QITS_RELEASE_STEP"; fi
+exec sh -c "$QITS_RELEASE_STEP"
+
+# networks [qits-system-runner-leases-1a2b3c4d]
+
+# RELEASE forged-node-values mirror-git
+docker
+create
+--init
+--name
+qits-system-runner-lease-l1-1a2b3c4d
+--network
+qits-system-runner-leases-1a2b3c4d
+--user
+1001
+--label
+qits.system.runner.spec-hash=h1
+--security-opt=no-new-privileges
+--cap-drop=ALL
+--memory
+4g
+--memory-swap
+8g
+--pids-limit
+512
+--cpus
+2
+--oom-score-adj
+800
+-v
+qits-system-runner-work-x-1a2b3c4d:/workspace
+-e
+GONOSUMDB=qits.example.eu
+-e
+GOPROXY=https://registry.qits.example.eu/artifacts/go/go,https://registry.qits.example.eu/artifacts/go/golang,off
+-e
+QITS_MAVEN_CENTRAL_URL=https://registry.qits.example.eu/artifacts/maven/central
+-e
+QITS_MAVEN_REPOSITORY_URL=https://registry.qits.example.eu/artifacts/maven/maven
+-e
+QITS_NODE_GIT_URL=http://172.30.0.1:47380/git/
+-e
+QITS_NPM_PROXY_URL=https://registry.qits.example.eu/artifacts/npm/npmjs/
+-e
+QITS_NPM_REGISTRY_URL=https://registry.qits.example.eu/artifacts/npm/npm/
+-e
+QITS_RELEASE_STEP=echo step
+-e
+QITS_TOKEN=qits_tok_X
+-e
+TZ=UTC
+--entrypoint
+/bin/sh
+registry.qits.example.eu/qits/build-images/ci-slot:1
+-c
+cd /workspace || exit
+exec 2>&1
+if command -v bash >/dev/null 2>&1; then exec bash -c "$QITS_RELEASE_STEP"; fi
+exec sh -c "$QITS_RELEASE_STEP"
+
+# networks [qits-system-runner-leases-1a2b3c4d]
+
+# RELEASE forged-node-values mirror-artifacts-and-git
+docker
+create
+--init
+--name
+qits-system-runner-lease-l1-1a2b3c4d
+--network
+qits-system-runner-leases-1a2b3c4d
+--user
+1001
+--label
+qits.system.runner.spec-hash=h1
+--security-opt=no-new-privileges
+--cap-drop=ALL
+--memory
+4g
+--memory-swap
+8g
+--pids-limit
+512
+--cpus
+2
+--oom-score-adj
+800
+-v
+qits-system-runner-work-x-1a2b3c4d:/workspace
+-e
+GONOSUMDB=qits.example.eu
+-e
+GOPROXY=http://172.30.0.1:47380/artifacts/registry/artifacts/go/go,http://172.30.0.1:47380/artifacts/registry/artifacts/go/golang,off
+-e
+QITS_MAVEN_CENTRAL_URL=http://172.30.0.1:47380/artifacts/registry/artifacts/maven/central
+-e
+QITS_MAVEN_REPOSITORY_URL=http://172.30.0.1:47380/artifacts/registry/artifacts/maven/maven
+-e
+QITS_NODE_GIT_URL=http://172.30.0.1:47380/git/
+-e
+QITS_NODE_GOPROXY=http://172.30.0.1:47380/artifacts/registry/artifacts/go/go,http://172.30.0.1:47380/artifacts/registry/artifacts/go/golang,off
+-e
+QITS_NPM_PROXY_URL=http://172.30.0.1:47380/artifacts/registry/artifacts/npm/npmjs/
+-e
+QITS_NPM_REGISTRY_URL=http://172.30.0.1:47380/artifacts/registry/artifacts/npm/npm/
+-e
+QITS_RELEASE_STEP=echo step
+-e
+QITS_TOKEN=qits_tok_X
+-e
+TZ=UTC
+--entrypoint
+/bin/sh
+registry.qits.example.eu/qits/build-images/ci-slot:1
+-c
+cd /workspace || exit
+exec 2>&1
+if command -v bash >/dev/null 2>&1; then exec bash -c "$QITS_RELEASE_STEP"; fi
+exec sh -c "$QITS_RELEASE_STEP"
+
+# networks [qits-system-runner-leases-1a2b3c4d]
+
