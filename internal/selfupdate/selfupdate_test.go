@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -139,7 +140,7 @@ func TestARunnerOutsideAContainerLeavesWithoutDocker(t *testing.T) {
 	r.u.Upgrade(context.Background(), upgrade(next, nextImage, nil), nil)
 	time.Sleep(50 * time.Millisecond)
 	equal(t, 0, len(fake.allCalls()))
-	check(t, strings.Contains(r.said.String(), "cannot start a successor; it stays draining"), r.said.String())
+	check(t, strings.Contains(r.said.String(), "cannot start a successor; it pulls nothing and serves"), r.said.String())
 }
 
 func TestADeployerManagedRunnerIgnoresEveryUpgrade(t *testing.T) {
@@ -182,27 +183,111 @@ func (i *fakeIntake) counts() [2]int32 { return [2]int32{i.drains.Load(), i.serv
 func (i *fakeIntake) draining() bool   { return i.drains.Load() > 0 && i.serves.Load() == 0 }
 
 // qits-4786: the pin moved to an image that was deleted and then back. The
-// rollover to the deleted tag is called off: no pull, no retry, intake serves.
+// pull fails while the runner still serves (it never drained), and the
+// rollover to the deleted tag is called off: no pull, no retry, no frame.
 func TestAPinBackAtItsOwnVersionCallsAFailingRolloverOff(t *testing.T) {
 	fake := newFakeDocker()
 	fake.answer("pull", 1, "", "Error response from daemon: manifest unknown")
-	r := newRig(t, fake, selfID)
+	host := &recorder{}
+	r := newRig(t, fake, selfID, WithSender(host))
 	intake := &fakeIntake{}
 	r.u.Upgrade(context.Background(), upgrade(next, nextImage, nil), intake)
 	waitFor(t, "the failed rollover", func() bool { return strings.Contains(r.said.String(), "could not roll over to") })
-	check(t, intake.draining(), "the rollover drains intake")
+	check(t, strings.Contains(r.said.String(), "still serving, retrying in"), r.said.String())
+	equal(t, [2]int32{0, 0}, intake.counts(), "a failing pull never drains")
 	r.u.Upgrade(context.Background(), upgrade(ownVersion, oldImage, nil), intake)
 	pulls := len(fake.callsOf("--config"))
 	time.Sleep(fast.MaxRetry + 2*fast.FirstRetry)
 	equal(t, pulls, len(fake.callsOf("--config")), "no pull after the call-off")
 	equal(t, 1, strings.Count(r.said.String(), "could not roll over to"), r.said.String())
 	check(t, strings.Contains(r.said.String(), "the rollover to "+next+" was called off: the pin is back at "+ownVersion), r.said.String())
-	equal(t, [2]int32{1, 1}, intake.counts(), "drained for the rollover, serving again after it")
+	equal(t, [2]int32{0, 0}, intake.counts(), "it never drained, so there is nothing to serve again")
 	reason := "x"
 	check(t, r.u.Retire(context.Background(), protocol.Retire{Reason: &reason}), "no upgrade is pending any more")
 	// The tag coming back is no longer this runner's business.
 	fake.answer("pull", 0, "", "")
 	time.Sleep(fast.MaxRetry)
+	equal(t, 0, len(detachedRuns(fake)))
+	equal(t, []string(nil), host.list(), "no UpgradeReady")
+}
+
+// recorder is the host and the session's intake in one, in order: the frames
+// sent and the drains and serves, plus what the fake docker was asked.
+type recorder struct {
+	mu     sync.Mutex
+	events []string
+}
+
+func (r *recorder) add(e string) {
+	r.mu.Lock()
+	r.events = append(r.events, e)
+	r.mu.Unlock()
+}
+
+func (r *recorder) list() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.events...)
+}
+
+func (r *recorder) Send(_ context.Context, f protocol.Frame) error {
+	if u, ok := f.(protocol.UpgradeReady); ok {
+		r.add("upgradeReady " + str(u.Version))
+	} else {
+		r.add(f.FrameType())
+	}
+	return nil
+}
+func (r *recorder) Drain() { r.add("drain") }
+func (r *recorder) Serve() { r.add("serve") }
+
+// watch records the pulls and the successor's run into r.
+func (r *recorder) watch(fake *fakeDocker) {
+	fake.wrap = func(args []string, s docker.Separated) docker.Separated {
+		switch {
+		case len(args) == 2 && args[0] == "pull":
+			r.add(fmt.Sprintf("pull %s %d", args[1], s.ExitCode))
+		case len(args) > 1 && args[0] == "run" && args[1] == "-d":
+			r.add("run successor")
+		}
+		return s
+	}
+}
+
+// qits-4786: it pulls while it serves; only a pull that worked says
+// UpgradeReady, once, and then drains; then the successor.
+func TestItPullsWhileServingAndSaysUpgradeReadyOnceBeforeItDrains(t *testing.T) {
+	fake := newFakeDocker()
+	runnerContainer(fake)
+	fake.answer("pull", 1, "", "Error response from daemon: manifest unknown")
+	host := &recorder{}
+	host.watch(fake)
+	r := newRig(t, fake, selfID, WithSender(host))
+	r.u.Upgrade(context.Background(), upgrade(next, nextImage, nil), host)
+	waitFor(t, "the failed pull", func() bool { return strings.Contains(r.said.String(), "still serving, retrying in") })
+	equal(t, []string{"pull " + nextImage + " 1"}, host.list(), "serving while the pull fails")
+	fake.answer("pull", 0, "", "")
+	waitFor(t, "the successor", func() bool { return len(detachedRuns(fake)) > 0 })
+	equal(t, []string{"pull " + nextImage + " 1", "pull " + nextImage + " 0", "upgradeReady " + next, "drain", "run successor"},
+		host.list())
+}
+
+// A replacement while drained stays drained, and says UpgradeReady for the new
+// version once that is pulled; a repeat of its Upgrade says it again.
+func TestAReplacementWhileDrainedSaysUpgradeReadyForTheNewVersion(t *testing.T) {
+	fake := newFakeDocker()
+	runnerContainer(fake)
+	host := &recorder{}
+	r := newRig(t, fake, selfID, WithSender(host))
+	r.u.quiescent = func() bool { return false }
+	third, thirdImage := "2026.1.3", "registry.example:5000/qits/qits-system-runner:2026.1.3"
+	r.u.Upgrade(context.Background(), upgrade(next, nextImage, nil), host)
+	waitFor(t, "ready", func() bool { return len(host.list()) == 2 })
+	r.u.Upgrade(context.Background(), upgrade(third, thirdImage, nil), host)
+	waitFor(t, "ready again", func() bool { return len(host.list()) == 4 })
+	r.u.Upgrade(context.Background(), upgrade(third, thirdImage, nil), host) // a reconnect's repeat
+	waitFor(t, "said again", func() bool { return len(host.list()) == 6 })
+	equal(t, []string{"upgradeReady " + next, "drain", "upgradeReady " + third, "drain", "upgradeReady " + third, "drain"}, host.list())
 	equal(t, 0, len(detachedRuns(fake)))
 }
 

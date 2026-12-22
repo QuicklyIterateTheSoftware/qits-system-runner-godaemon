@@ -151,7 +151,10 @@ func TestARunnerWithSelfUpdateOffIgnoresAnUpgrade(t *testing.T) {
 	}
 }
 
-func TestASelfUpdatingRunnerDrainsOnAnUpgradeAndReadsABlankDigestAsNone(t *testing.T) {
+// qits-4786: an Upgrade leaves the ledger serving while the pull runs (a
+// Backlog still asks for work); the pull done says UpgradeReady, once, and
+// then the ledger drains.
+func TestASelfUpdatingRunnerServesWhileItPullsAndDrainsAfterUpgradeReady(t *testing.T) {
 	h := start(t, nil)
 	c := h.host.accept()
 	next[protocol.Hello](t, c)
@@ -162,21 +165,34 @@ func TestASelfUpdatingRunnerDrainsOnAnUpgradeAndReadsABlankDigestAsNone(t *testi
 		defer h.life.mu.Unlock()
 		return len(h.life.upgrades) == 1
 	})
-	if !h.rt.Ledger().Draining() || h.life.upgrades[0].SHA256 != nil {
+	if h.rt.Ledger().Draining() || h.life.upgrades[0].SHA256 != nil {
 		t.Fatalf("draining %v sha %v", h.rt.Ledger().Draining(), h.life.upgrades[0].SHA256)
+	}
+	c.send(t, protocol.Backlog{Queued: 1})
+	next[protocol.Reserve](t, c)
+	h.life.pulled(t, h.rt, "2027.1.1")
+	ready := next[protocol.UpgradeReady](t, c)
+	if str(ready.Version) != "2027.1.1" || !h.rt.Ledger().Draining() {
+		t.Fatalf("ready %s draining %v", str(ready.Version), h.rt.Ledger().Draining())
 	}
 }
 
-// qits-4786: the pin back at the runner's own version reaches the lifecycle,
-// which calls the pending rollover off; the session drains nothing itself, and
-// the ledger serves: a Backlog asks for work again.
+// The pin back at the runner's own version reaches the lifecycle, which calls
+// the pending rollover off; the session drains nothing itself, and the ledger
+// serves: a Backlog asks for work again.
 func TestAnOwnVersionUpgradeAfterAPendingRolloverLeavesTheLedgerServing(t *testing.T) {
 	h := start(t, nil)
 	c := h.host.accept()
 	next[protocol.Hello](t, c)
 	c.send(t, ack(1))
 	c.send(t, protocol.Upgrade{Version: protocol.Ptr("2027.1.1"), Image: protocol.Ptr("r/qits/qits-system-runner:2027.1.1")})
-	eventually(t, "the drain", h.rt.Ledger().Draining)
+	eventually(t, "the upgrade", func() bool {
+		h.life.mu.Lock()
+		defer h.life.mu.Unlock()
+		return len(h.life.upgrades) == 1
+	})
+	h.life.pulled(t, h.rt, "2027.1.1")
+	next[protocol.UpgradeReady](t, c)
 	c.send(t, protocol.Upgrade{Version: protocol.Ptr(ownVersion), Image: protocol.Ptr("r/qits/qits-system-runner:" + ownVersion)})
 	eventually(t, "the own-version upgrade", func() bool {
 		h.life.mu.Lock()
@@ -186,6 +202,17 @@ func TestAnOwnVersionUpgradeAfterAPendingRolloverLeavesTheLedgerServing(t *testi
 	eventually(t, "serving", func() bool { return !h.rt.Ledger().Draining() })
 	c.send(t, protocol.Backlog{Queued: 1})
 	next[protocol.Reserve](t, c)
+}
+
+// The Hello says pullsBeforeDrain exactly when the runner rolls itself over.
+func TestTheHelloSaysItPullsBeforeItDrainsOnlyWhenItSelfUpdates(t *testing.T) {
+	for _, on := range []bool{true, false} {
+		h := start(t, func(s *settings.Settings) { s.SelfUpdate = on })
+		hello := next[protocol.Hello](t, h.host.accept())
+		if hello.Capabilities == nil || hello.Capabilities.PullsBeforeDrain != on {
+			t.Fatalf("self-update %v: capabilities %+v", on, hello.Capabilities)
+		}
+	}
 }
 
 func TestTheHostClosingRunnerDeletedDecommissionsAtOnce(t *testing.T) {

@@ -68,10 +68,10 @@ type Domain interface {
 // Lifecycle is the node half of the session's lifecycle frames. Java:
 // NodeLifecycle (SelfUpdate + Decommission + Housekeeping).
 type Lifecycle interface {
-	// Upgrade takes the host's pin: a rollover to another version (which drains
-	// intake), or the runner's own version, which calls a pending rollover off
-	// (and serves intake again). It must not block: the docker work runs on the
-	// lifecycle's own goroutine.
+	// Upgrade takes the host's pin: a rollover to another version (pulled while
+	// intake still serves; then UpgradeReady and the drain), or the runner's own
+	// version, which calls a pending rollover off (and serves intake again). It
+	// must not block: the docker work runs on the lifecycle's own goroutine.
 	Upgrade(ctx context.Context, u protocol.Upgrade, intake runner.Intake)
 	// Retire reports whether to leave (exit 0) on a SUPERSEDED Retire.
 	Retire(ctx context.Context, r protocol.Retire) bool
@@ -342,11 +342,16 @@ func (r *Runtime) session(ctx context.Context, conn *websocket.Conn) {
 			defer r.recovered("the session start")
 			r.o.Domain.OnSessionStart(sctx, r, carried)
 		}()
+		caps := r.o.Domain.Capabilities(sctx, r.o.Host)
+		// A self-updating runner pulls its next version while it still serves and
+		// says UpgradeReady before it drains (qits-4786); a deployer-managed one
+		// never rolls itself over.
+		caps.PullsBeforeDrain = r.o.Settings.SelfUpdate
 		hello := protocol.Hello{
 			RunnerVersion:     protocol.Ptr(r.o.Version),
 			CapabilityVersion: identity.CapabilityVersion,
 			Slots:             r.o.Settings.Slots,
-			Capabilities:      protocol.Ptr(r.o.Domain.Capabilities(sctx, r.o.Host)),
+			Capabilities:      protocol.Ptr(caps),
 			HeldLeases:        carried,
 		}
 		r.mu.Lock()

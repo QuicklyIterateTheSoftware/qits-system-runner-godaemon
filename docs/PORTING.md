@@ -180,7 +180,7 @@ resolvers, memory limit/generation); failures and pulls come from Outcomes.
 | When                          | The dispatcher calls                                                      |
 |-------------------------------|---------------------------------------------------------------------------|
 | session start (every connect) | `Leases.Running()` -> `Session.Taken` for each not held                    |
-| Hello                         | `Dispatcher.Capabilities` (docker info read once; `Facts.KVM()`; credential volume) |
+| Hello                         | `Dispatcher.Capabilities` (docker info read once; `Facts.KVM()`; credential volume); the session sets `pullsBeforeDrain` to SELF_UPDATE |
 | Ack (blank prefixes read nil) | `Facts.Start` (once), `node/converge: Leases.OnAck`, `node/mirror`, `node/buildplane`, `SignIns.OnAck`, `SignIns.ScheduleProbe(0)`, `Edge.Start`, a forced inventory, the 15 s / 5 s ticks; `Kick()` all when an estate already came this session |
 | dropped carried leases        | `Leases.Running()` -> re-hold the dropped ones still running              |
 | `estate`                      | the lanes above                                                           |
@@ -190,7 +190,7 @@ resolvers, memory limit/generation); failures and pulls come from Outcomes.
 | `docker`                      | `Housekeeping.Docker` -> one `docker-result`                              |
 | `exec`                        | `Leases.Exec` -> one `exec-result`; after CANCEL, `Kick(lease)`            |
 | first Ack of the process      | `SelfUpdate.RemovePredecessors`, then `Housekeeping.Start`                 |
-| `upgrade` (SELF_UPDATE=true)  | `SelfUpdate.Upgrade(u, ledger.Rollover())` (sha256 "" already nil): drains the ledger for another version, calls a pending rollover off and serves again for its own (qits-4786) |
+| `upgrade` (SELF_UPDATE=true)  | `SelfUpdate.Upgrade(u, ledger.Rollover())` (sha256 "" already nil): another version is pulled while the runner still serves; once the pull worked it sends `upgradeReady{version}` and drains the ledger. Its own version calls a pending rollover off and serves again (qits-4786) |
 | `retire` SUPERSEDED           | `SelfUpdate.Retire(r)`: true -> `SelfUpdate.Leave`, exit 0                |
 | `retire` DELETED, close 1008 `RUNNER_DELETED` | `Dispatcher.OnDecommission` (ends with `Edge.(dispatch.NetworkLeaver).LeaveNetwork`, qits-4390, whatever came before), `SelfUpdate.Halt`/`Housekeeping.Stop`, `SelfUpdate.Decommission(Dispatcher.Teardown())`, exit 0 |
 | invalid_client streak         | `Halt`, `SelfUpdate.Leave`, exit 0, nothing removed                       |
@@ -308,7 +308,11 @@ Constructor: `newSelfUpdate(env, quiescent, successorNetworking)`, plus set
 `wiring.Helper`. Checklist: [ ] successor started with the same env, mounts,
 labels, restart policy as the install script, the rollover timeout
 (`Settings.RolloverTimeout`) [ ] pull under a throwaway login made of the
-runner's own client pair; digest checked unless nil [ ] waits for quiescent
+runner's own client pair; digest checked unless nil [ ] pulls while it
+still serves; after a good pull `upgradeReady{version}`, then the drain; a
+repeat Upgrade of that version says it again (qits-4786) [ ] one retry chain;
+an Upgrade to its own version calls a rollover without a successor off
+[ ] waits for quiescent
 [ ] Retire semantics as Java [ ] predecessor sweep never removes itself
 [ ] helper reads DOCKER_BINARY, DECOMMISSION_VOLUME, DECOMMISSION_TEARDOWN,
 prints `qits-system-runner decommission: ...`, exit 1 on failure

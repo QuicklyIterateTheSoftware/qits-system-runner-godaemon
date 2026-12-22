@@ -83,6 +83,14 @@ is the contract: the docker socket, the state volume
 plus tuning. `qits-system-runner health` answers from the heartbeat file, for
 whoever wants to gate on it; the image has no HEALTHCHECK, as the Java one had none.
 
+Self-update (`QITS_SYSTEM_RUNNER_SELF_UPDATE`, on unless the runner is
+deployer-managed): the Hello says `pullsBeforeDrain`. On an Upgrade to another
+version the runner pulls the image while it still serves; once the pull worked
+it sends `upgradeReady{version}` (qits-system stops giving it work) and drains,
+waits for its domain to be quiescent and starts its successor. A failed pull
+leaves it serving and retries, 30 s doubling to 10 min. An Upgrade to its own
+version calls a rollover off until its successor is starting (qits-4786).
+
 Exit codes: 0 orderly (retired, decommissioned, credentials revoked),
 2 misconfigured, 3 qits-system unreachable at registration, 4 capability
 version mismatch, 5 registration refused, 6 client.json or the registration
