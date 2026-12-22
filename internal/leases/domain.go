@@ -151,6 +151,7 @@ func NewWith(env runner.Env, deps Deps, seams Seams) (*Domain, error) {
 		retry: map[string]bool{}, silentSince: map[string]time.Time{}, unstarted: map[string][]string{},
 		found: map[string]foundContainer{}, replacing: map[string]bool{}, kept: map[string]keptPreparer{},
 		waitsSince: map[string]time.Time{}}
+	d.launcher.heldKey = d.holdsWorkKey
 	d.launcher.turns = NewTurns(Makings, func(ids ...string) {
 		if d.env.Kick != nil && !d.closed.Load() {
 			kicks := make([]runner.LeaseID, len(ids))
@@ -266,6 +267,16 @@ func (d *Domain) holdsReleaseWork(workKey string) bool {
 		return false
 	}
 	volume, err := d.volumes.Work(workKey)
+	return err == nil && !slices.Contains(e.Purges, volume)
+}
+
+// holdsWorkKey reports whether the latest estate holds key's work volume and purges none of it.
+func (d *Domain) holdsWorkKey(key string) bool {
+	e := d.latest()
+	if e == nil || !slices.Contains(e.WorkVolumes, key) {
+		return false
+	}
+	volume, err := d.volumes.Work(key)
 	return err == nil && !slices.Contains(e.Purges, volume)
 }
 
@@ -466,7 +477,11 @@ func (d *Domain) HoldWorkVolumes(ctx context.Context, e protocol.Estate) error {
 			// docker may have finished a removal late: what is known of it is asked again (qits-4383)
 			d.releaseWork.NotListed(key)
 		}
-		if release && d.releaseWork.BindsHeld(ctx) {
+		binds, unsure := false, ""
+		if release {
+			binds, unsure = d.releaseWork.BindsHeldWhy(ctx)
+		}
+		if binds {
 			if why := d.releaseWork.Ensure(ctx, driver, key, deadline); why != "" {
 				d.log.Warn(fmt.Sprintf("system-runner could not make the work volume %s: %s", volume, why))
 			}
@@ -475,7 +490,7 @@ func (d *Domain) HoldWorkVolumes(ctx context.Context, e protocol.Estate) error {
 		if here[volume] {
 			continue
 		}
-		if unsure := d.releaseWork.Unsure(); release && unsure != "" {
+		if unsure != "" {
 			d.log.Warn(fmt.Sprintf("system-runner makes the work volume %s later: %s", volume, unsure))
 			continue
 		}

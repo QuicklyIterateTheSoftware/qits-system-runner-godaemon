@@ -90,3 +90,25 @@ func TestAHoldAfterThePurgeBeganKeepsItsDirectoryAndGitVolume(t *testing.T) {
 		t.Fatal(fx.f.Joined())
 	}
 }
+
+// Review finding 10: why Binds was no answer is its own caller's, never another lane's.
+func TestBindsSaysWhyOfItsOwnCall(t *testing.T) {
+	fx := newFixture(t)
+	ctx := context.Background()
+	fx.f.AnswerFor("volume-inspect", rootVol, 1, "", "Cannot connect to the Docker daemon")
+	if binds, why := fx.w.BindsWhy(ctx); binds || !strings.Contains(why, "Cannot connect") {
+		t.Fatal(binds, why)
+	}
+	fx.absent(rootVol)
+	if binds, why := fx.w.BindsWhy(ctx); binds || why != "" {
+		t.Fatal(binds, why)
+	}
+	fx.setImage("")
+	if binds, why := fx.w.BindsHeldWhy(ctx); binds || !strings.Contains(why, "which image") {
+		t.Fatal(binds, why)
+	}
+	fx.setImage(selfImage)
+	if binds, why := fx.w.BindsHeldWhy(ctx); !binds || why != "" {
+		t.Fatal(binds, why)
+	}
+}

@@ -56,6 +56,9 @@ type ShrinkCheck interface {
 // looked into (zero: it could).
 type keptPreparer struct {
 	unread time.Time
+	// looked is when it was last looked into: the time up to a look docker
+	// did not answer is not counted as unread (qits-4294 review, 13).
+	looked time.Time
 }
 
 type appliedMemory struct {
@@ -115,6 +118,9 @@ type Launcher struct {
 	// lease's exit to the next one either. No path: kept in memory alone.
 	marks   statefile.File
 	marksMu sync.Mutex
+
+	// heldKey reports whether the latest estate holds a work key (qits-4383).
+	heldKey func(key string) bool
 
 	// turns is who may make a container now (qits-4383); waitsSince is since
 	// when a lease waits for its turn.
@@ -607,7 +613,7 @@ func (l *Launcher) keepsPreparer(ctx context.Context, entry protocol.LeaseEntry,
 	l.mu.Unlock()
 	keep := func(unread time.Time) {
 		l.mu.Lock()
-		l.kept[leaseID] = keptPreparer{unread: unread}
+		l.kept[leaseID] = keptPreparer{unread: unread, looked: l.now()}
 		l.mu.Unlock()
 	}
 	status := pulls.Status{Phase: pulls.Ready}
@@ -635,12 +641,23 @@ func (l *Launcher) keepsPreparer(ctx context.Context, entry protocol.LeaseEntry,
 	if busy == nil {
 		return false
 	}
+	// Only a look docker answered with an error counts as one that could not
+	// be read: on a slow node a look that times out, or is backed off after
+	// one, says nothing of the container, and replacing it would kill the
+	// release steps that run in it (qits-4294 review, 13); the time unread
+	// stands still meanwhile. One that found a command at work is an answer.
 	var unread time.Time
 	if !busy.ByWork {
-		now := l.now()
 		l.mu.Lock()
-		unread = l.kept[leaseID].unread
+		was := l.kept[leaseID]
 		l.mu.Unlock()
+		unread = was.unread
+		if busy.Unanswered && !unread.IsZero() && !was.looked.IsZero() {
+			unread = unread.Add(l.now().Sub(was.looked))
+		}
+	}
+	if !busy.ByWork && !busy.Unanswered {
+		now := l.now()
 		if unread.IsZero() {
 			unread = now
 		}
@@ -948,10 +965,20 @@ func (l *Launcher) Warm(ctx context.Context, image string, room func(string) boo
 	}
 }
 
-// bound reports whether a RELEASE lease's work volume is made bound into the release work volume.
-func (l *Launcher) bound(ctx context.Context, entry protocol.LeaseEntry) bool {
-	return entry.WorkVolume != nil && strings.HasPrefix(*entry.WorkVolume, protocol.ReleaseWorkKeyPrefix) &&
-		l.releaseWork.Binds(ctx)
+// bound reports whether a lease's work volume is made bound into the release
+// work volume: only a request's (rel-...) ever is, and one the estate holds
+// as the node's preparer would (BindsHeld, qits-4724), as the lease's lane is
+// often quicker than the work volumes' (qits-4383). unsure is why docker did
+// not say, of this call alone: another lane's trouble never holds a lease up.
+func (l *Launcher) bound(ctx context.Context, entry protocol.LeaseEntry) (bound bool, unsure string) {
+	key := deref(entry.WorkVolume)
+	if !strings.HasPrefix(key, protocol.ReleaseWorkKeyPrefix) {
+		return false, ""
+	}
+	if l.heldKey != nil && l.heldKey(key) {
+		return l.releaseWork.BindsHeldWhy(ctx)
+	}
+	return l.releaseWork.BindsWhy(ctx)
 }
 
 // End stops and removes the lease's container, if there is one, and every
@@ -1103,12 +1130,13 @@ func (l *Launcher) create(ctx context.Context, entry protocol.LeaseEntry, policy
 	}
 	// qits-3510: the request's git store read-only over its work volume
 	gitReadOnly := policy.GitReadOnly(entry)
-	bound := policy.WorkVolume && !policy.Preparer() && l.bound(ctx, entry)
-	if policy.WorkVolume && !policy.Preparer() && !bound {
-		if unsure := l.releaseWork.Unsure(); unsure != "" {
-			// a plain volume would stay plain: the preparer never sees it (qits-3956)
-			return l.silent(leaseID, unsure, true)
-		}
+	bound, unsure := false, ""
+	if policy.WorkVolume && !policy.Preparer() {
+		bound, unsure = l.bound(ctx, entry)
+	}
+	if unsure != "" {
+		// a plain volume would stay plain: the preparer never sees it (qits-3956)
+		return l.silent(leaseID, unsure, true)
 	}
 	views = append([]docker.VolumeView(nil), views...)
 	if gitReadOnly {

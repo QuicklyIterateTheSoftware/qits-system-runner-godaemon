@@ -206,11 +206,18 @@ func (w *ReleaseWork) EnsureRoot(ctx context.Context, driver docker.ContainersDr
 // estate has a preparer, and on a node where one ran before (qits-3956). One
 // whose docker cannot say makes none for now (Unsure) and is asked again.
 func (w *ReleaseWork) Binds(ctx context.Context) bool {
+	binds, _ := w.BindsWhy(ctx)
+	return binds
+}
+
+// BindsWhy is Binds, and why it is no answer ("" when it is one): its caller's
+// own, never what another lane's call left (qits-4383).
+func (w *ReleaseWork) BindsWhy(ctx context.Context) (bool, string) {
 	w.mu.Lock()
-	w.unsure = ""
 	if w.active || w.ran {
+		w.unsure = ""
 		w.mu.Unlock()
-		return true
+		return true, ""
 	}
 	w.mu.Unlock()
 	ran, err := Exists(ctx, w.docker, w.Volume(), 0)
@@ -218,28 +225,37 @@ func (w *ReleaseWork) Binds(ctx context.Context) bool {
 	defer w.mu.Unlock()
 	if err != nil {
 		w.unsure = err.Error()
-		return false
+		return false, w.unsure
 	}
+	w.unsure = ""
 	w.ran = w.ran || ran
-	return ran
+	return ran, ""
 }
 
 // BindsHeld reports whether a request volume the estate holds is made bound:
 // where Binds says so, and on a node whose first preparer is yet to come
 // (qits-4724). While the runner does not know its own image, none is made.
 func (w *ReleaseWork) BindsHeld(ctx context.Context) bool {
-	if w.Binds(ctx) {
-		return true
-	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.unsure == "" && w.ownImage() == "" {
-		w.unsure = "docker did not say yet which image system-runner runs from"
-	}
-	return w.unsure == ""
+	binds, _ := w.BindsHeldWhy(ctx)
+	return binds
 }
 
-// Unsure is why the last Binds was no answer; "" when it was one.
+// BindsHeldWhy is BindsHeld, and why it is no answer, as BindsWhy.
+func (w *ReleaseWork) BindsHeldWhy(ctx context.Context) (bool, string) {
+	binds, unsure := w.BindsWhy(ctx)
+	if binds {
+		return true, ""
+	}
+	if unsure == "" && w.ownImage() == "" {
+		unsure = "docker did not say yet which image system-runner runs from"
+		w.mu.Lock()
+		w.unsure = unsure
+		w.mu.Unlock()
+	}
+	return unsure == "", unsure
+}
+
+// Unsure is why the last Binds, of any caller, was no answer; "" when it was one.
 func (w *ReleaseWork) Unsure() string {
 	w.mu.Lock()
 	defer w.mu.Unlock()

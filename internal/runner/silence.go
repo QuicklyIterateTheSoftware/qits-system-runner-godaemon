@@ -40,6 +40,7 @@ var busy = regexp.MustCompile(`removal of container \S+ is already in progress|n
 	`|code = (deadlineexceeded|unavailable)` +
 	`|containerd\.sock\b.*connection refused` +
 	`|did not receive an exit event` +
+	`|attaching to network failed\b.*deadline exceeded` +
 	`|is marked for removal and cannot be` +
 	`|no such container`)
 
