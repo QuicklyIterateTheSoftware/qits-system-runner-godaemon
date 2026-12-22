@@ -141,6 +141,8 @@ type fakeDomain struct {
 	decommiss   int
 	ackGate     chan struct{} // when non-nil, OnAck waits on it
 	frameSignal chan protocol.Frame
+	decomGate   chan struct{} // when non-nil, OnDecommission waits on it
+	decomErr    error         // the context's Err when OnDecommission went on
 }
 
 func newFakeDomain() *fakeDomain { return &fakeDomain{frameSignal: make(chan protocol.Frame, 256)} }
@@ -178,8 +180,12 @@ func (d *fakeDomain) OnSessionLost() {
 	d.mu.Unlock()
 }
 func (d *fakeDomain) Quiescent() bool { return true }
-func (d *fakeDomain) OnDecommission(context.Context, runner.Session) {
+func (d *fakeDomain) OnDecommission(ctx context.Context, _ runner.Session) {
+	if d.decomGate != nil {
+		<-d.decomGate
+	}
 	d.mu.Lock()
+	d.decomErr = ctx.Err()
 	d.decommiss++
 	d.mu.Unlock()
 }
@@ -191,7 +197,9 @@ type fakeLifecycle struct {
 	retire    bool
 	left      int
 	firstAcks int
+	firstCtx  context.Context
 	decom     int
+	decomErr  error
 }
 
 func (l *fakeLifecycle) Upgrade(_ context.Context, u protocol.Upgrade) {
@@ -205,14 +213,16 @@ func (l *fakeLifecycle) Leave(context.Context) {
 	l.left++
 	l.mu.Unlock()
 }
-func (l *fakeLifecycle) FirstAck(context.Context) {
+func (l *fakeLifecycle) FirstAck(ctx context.Context) {
 	l.mu.Lock()
+	l.firstCtx = ctx
 	l.firstAcks++
 	l.mu.Unlock()
 }
 func (l *fakeLifecycle) Halt() {}
-func (l *fakeLifecycle) Decommission(context.Context, []runner.TeardownItem) {
+func (l *fakeLifecycle) Decommission(ctx context.Context, _ []runner.TeardownItem) {
 	l.mu.Lock()
+	l.decomErr = ctx.Err()
 	l.decom++
 	l.mu.Unlock()
 }

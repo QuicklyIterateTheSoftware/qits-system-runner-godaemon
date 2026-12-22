@@ -342,3 +342,59 @@ func drainUntilType(c *hostConn, typ string) <-chan []byte {
 	}()
 	return out
 }
+
+// Housekeeping is started on the process's first Ack and runs for the process's life: the
+// context FirstAck gets must survive the socket it arrived on (1853e65).
+func TestTheFirstAcksHousekeepingContextOutlivesAReconnect(t *testing.T) {
+	h := start(t, nil)
+	c := h.host.accept()
+	next[protocol.Hello](t, c)
+	c.send(t, ack(1))
+	eventually(t, "first Ack's node work", func() bool {
+		h.life.mu.Lock()
+		defer h.life.mu.Unlock()
+		return h.life.firstAcks == 1
+	})
+	_ = c.c.Close(websocket.StatusGoingAway, "restart")
+	c2 := h.host.accept()
+	next[protocol.Hello](t, c2)
+	c2.send(t, ack(1))
+	c2.send(t, protocol.ProbeLogin{})
+	<-h.domain.frameSignal
+	h.life.mu.Lock()
+	defer h.life.mu.Unlock()
+	if h.life.firstAcks != 1 {
+		t.Fatalf("FirstAck ran %d times", h.life.firstAcks)
+	}
+	if err := h.life.firstCtx.Err(); err != nil {
+		t.Fatalf("the reconnect ended housekeeping's context: %v", err)
+	}
+}
+
+// The host sends Retire(deleted) and then closes the socket with 1008 RUNNER_DELETED; the
+// decommission that the Retire started must still run with a live context (1853e65).
+func TestADeletedRetireDecommissionsWithALiveContextAfterTheHostClosesTheSocket(t *testing.T) {
+	h := start(t, nil)
+	h.domain.decomGate = make(chan struct{})
+	c := h.host.accept()
+	next[protocol.Hello](t, c)
+	c.send(t, ack(1))
+	c.send(t, protocol.Retire{Reason: protocol.Ptr("deleted"), Kind: protocol.RetireDeleted})
+	time.Sleep(50 * time.Millisecond) // the decommission is waiting in OnDecommission
+	_ = c.c.Close(websocket.StatusPolicyViolation, DeletedReason)
+	eventually(t, "the socket ends", func() bool { return !h.rt.Connected() })
+	close(h.domain.decomGate)
+	if code := h.exited(t); code != exits.OK {
+		t.Fatalf("exit %d", code)
+	}
+	h.domain.mu.Lock()
+	defer h.domain.mu.Unlock()
+	h.life.mu.Lock()
+	defer h.life.mu.Unlock()
+	if h.domain.decommiss != 1 || h.life.decom != 1 {
+		t.Fatalf("domain %d node %d", h.domain.decommiss, h.life.decom)
+	}
+	if h.domain.decomErr != nil || h.life.decomErr != nil {
+		t.Fatalf("the decommission ran on an ended context: domain %v node %v", h.domain.decomErr, h.life.decomErr)
+	}
+}
