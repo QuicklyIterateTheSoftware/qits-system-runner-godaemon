@@ -331,3 +331,21 @@ func TestALeaseNeverWaitsBehindAWarmPullAndSharesTheOneOfItsOwnImage(t *testing.
 		t.Fatal(fx.fake.Joined())
 	}
 }
+
+// What the host image cleanup keeps PROTECTED is what the old lease images'
+// pass keeps: the estate's images, the sign-in probe image, the node mirror's
+// and the runner's own. Java: SystemRunnerDomain.protectedImages.
+func TestTheProtectedImagesAreTheImageScopesKeepWithTheMirrorAndTheProbe(t *testing.T) {
+	fx := newFixture(t)
+	if got := fx.d.ProtectedImages(); len(got) != 0 {
+		t.Fatalf("before an estate: %v", got)
+	}
+	mirror, probe := registry+"node-mirror:2026.1201.1", registry+"signin-probe:2026.1201.1"
+	fx.d.OnAck(t.Context(), protocol.Ack{SlotImages: slotImages, ProbeImage: str(probe),
+		NodeMirror: &protocol.NodeMirror{Images: true, Image: str(mirror)}})
+	if err := fx.d.Estate(t.Context(), protocol.Estate{Leases: []protocol.LeaseEntry{workspace(l1, h1)}}); err != nil {
+		t.Fatal(err)
+	}
+	eq(t, []string{"registry.example/qits-system-runner:1", mirror, probe, wsImage},
+		fx.d.ProtectedImages())
+}

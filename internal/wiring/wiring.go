@@ -42,11 +42,22 @@ func newLeases(env runner.Env, areas ...any) leases.Leases {
 }
 
 func newHousekeeping(env runner.Env, l leases.Leases, passes []runner.HousekeepingPass) housekeeping.Housekeeping {
+	return housekeeping.New(env, passes, housekeepingOptions(l))
+}
+
+// housekeepingOptions is what housekeeping takes from the leases area: its work
+// volumes, and what its old lease images' pass keeps, so the host image cleanup
+// never removes the node mirror's or the sign-in probe's image (Java:
+// SystemRunnerDomain.protectedImages).
+func housekeepingOptions(l leases.Leases) housekeeping.Options {
 	var opts housekeeping.Options
 	if wv, ok := l.(housekeeping.WorkVolumes); ok {
 		opts.WorkVolumes = wv
 	}
-	return housekeeping.New(env, passes, opts)
+	if p, ok := l.(interface{ ProtectedImages() []string }); ok {
+		opts.ProtectedImages = p.ProtectedImages
+	}
+	return opts
 }
 
 func newBuildPlane(env runner.Env, e edge.Edge) buildplane.BuildPlane {

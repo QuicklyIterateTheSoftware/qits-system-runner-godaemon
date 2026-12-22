@@ -638,6 +638,21 @@ func (d *Domain) imageScope() pulls.Scope {
 	return pulls.ScopeOf(current, prefixes, platform)
 }
 
+// ProtectedImages is what the old lease images' pass keeps — the current
+// images (the probe image among them), the node mirror's and the runner's own
+// image — for the host image cleanup to keep PROTECTED. Nothing before an
+// estate was taken. Java: SystemRunnerDomain.protectedImages, its
+// imageScope().keep().
+func (d *Domain) ProtectedImages() []string {
+	keep := d.imageScope().Keep
+	out := make([]string, 0, len(keep))
+	for image := range keep {
+		out = append(out, image)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // currentImages is every spec image of the latest estate, its warm images and
 // the probe image; nothing at all before an estate was taken (qits-2513).
 func (d *Domain) currentImages() []string {
