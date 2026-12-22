@@ -1,7 +1,6 @@
 package housekeeping
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -869,13 +868,4 @@ func unread(r runner.DockerResult, what string) string {
 		return what + " answered more than the runner reads: nothing is decided on a short list"
 	}
 	return ""
-}
-
-// compact is JSON text without insignificant whitespace (for tests and logs).
-func compact(s string) string {
-	var b bytes.Buffer
-	if err := json.Compact(&b, []byte(s)); err != nil {
-		return s
-	}
-	return b.String()
 }
