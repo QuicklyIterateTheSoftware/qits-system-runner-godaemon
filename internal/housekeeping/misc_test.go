@@ -100,24 +100,25 @@ func TestTheOnlineCpusAreCountedFromTheList(t *testing.T) {
 
 // --- RunnerImages ------------------------------------------------------------------------------
 
-const imagesRepo = "registry.qits.example/qits/qits-system-runner"
+const imagesRepo = "registry.qits.example/qits/qits-system-runner-go"
 
 func imagesFake() *fakeDocker {
 	f := newFake()
 	f.fallback = docker.Separated{ExitCode: 1, StderrTail: "No such image"}
 	f.answer("docker image ls --no-trunc --format {{.Repository}}:{{.Tag}}|{{.ID}}", strings.Join([]string{
 		imagesRepo + ":2026.1.1|sha256:own",
-		"qits/qits-system-runner:latest|sha256:own",
+		"qits/qits-system-runner-go:latest|sha256:own",
 		imagesRepo + ":2026.1.0|sha256:old",
 		imagesRepo + ":2026.0.9|sha256:used",
-		"qits/qits-system-runner:<none>|sha256:dangling",
+		"qits/qits-system-runner-go:<none>|sha256:dangling",
 		"alpine:3|sha256:alpine",
 		imagesRepo + "-other:1|sha256:other",
+		"registry.qits.example/qits/qits-system-runner:2026.1.0|sha256:java",
 		"registry.example:5000/qits/qits-ci-runner:2026.1.0|sha256:neighbour",
 		"",
 	}, "\n"))
 	f.answer("docker inspect --format {{.Image}} 0123456789ab", "sha256:own\n")
-	for ref, id := range map[string]string{imagesRepo + ":2026.1.1": "own", "qits/qits-system-runner:latest": "own",
+	for ref, id := range map[string]string{imagesRepo + ":2026.1.1": "own", "qits/qits-system-runner-go:latest": "own",
 		imagesRepo + ":2026.1.0": "old", imagesRepo + ":2026.0.9": "used"} {
 		f.answer("docker image inspect --format {{.Id}} "+ref, "sha256:"+id+"\n")
 	}
@@ -150,7 +151,10 @@ func TestARunnerThatCannotTellItsOwnImageRemovesNothing(t *testing.T) {
 }
 
 func TestARunnerRepositoryIsRecognisedUnderAnyRegistryAndNothingElseIs(t *testing.T) {
-	equal(t, true, IsRunnerRepository("qits/qits-system-runner"))
+	equal(t, true, IsRunnerRepository("qits/qits-system-runner-go"))
+	// The Java runner's images are its own housekeeping's, never this runner's (qits-4294).
+	equal(t, false, IsRunnerRepository("qits/qits-system-runner"))
+	equal(t, false, IsRunnerRepository("registry.qits.example/qits/qits-system-runner"))
 	equal(t, true, IsRunnerRepository(imagesRepo))
 	equal(t, false, IsRunnerRepository(imagesRepo+"-x"))
 	equal(t, false, IsRunnerRepository("registry.qits.example/other/qits-system-runner2"))

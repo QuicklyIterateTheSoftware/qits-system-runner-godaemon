@@ -1,12 +1,16 @@
 archetype: go-service
 
 artifacts:
-  # THE RUNNER IS AN IMAGE, and only an image (qits-4294): the Go port of qits-system-runner-daemon
-  # publishes under the Java runner's name, qits/qits-system-runner, so the install script, every
-  # Upgrade's image and Dockerfile.pins keep naming the same repository, and a Java runner rolls
-  # over onto a Go tag like onto any other. docker/Dockerfile's last stage is the image.
+  # THE RUNNER IS AN IMAGE, and only an image (qits-4294): the Go port of qits-system-runner-daemon.
+  # It publishes under its OWN repository, qits/qits-system-runner-go, not the Java runner's
+  # qits/qits-system-runner: qits-maintenance bumps a pin to the newest version of an image name, so
+  # sharing the name would move qits-system's service pin (Dockerfile.pins SYSTEM_RUNNER) to the Go
+  # runner and roll every target over at once. During the rollout a target is moved by its own
+  # runner pin (`qits targets runner-image set`), which accepts either repository; a Java runner
+  # rolls over onto the Go image like onto any other, and back. At the retire step the service pin
+  # moves to this repository. docker/Dockerfile's last stage is the image.
   - type: docker
-    name: qits/qits-system-runner
+    name: qits/qits-system-runner-go
     sbom: .sbom/sbom.json
     build:
       args:

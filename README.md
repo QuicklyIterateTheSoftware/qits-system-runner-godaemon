@@ -1,11 +1,12 @@
 # qits-system-runner-godaemon
 
 The **target runner** in Go: the process that runs on every target node in a
-`qits/qits-system-runner` container, holds a websocket to qits-system and
+`qits/qits-system-runner-go` container, holds a websocket to qits-system and
 converges the node to the estate qits-system sends (lease containers, volumes,
 the build plane, the node mirror, sign-ins, housekeeping). It replaces
-`qits-system-runner-daemon` (Java/Quarkus native) one for one: the same image
-name, the same `QITS_SYSTEM_RUNNER_*` settings, exit codes, labels, container
+`qits-system-runner-daemon` (Java/Quarkus native) one for one, under its own
+image name during the staged rollout (`qits/qits-system-runner-go`; see
+`.config/qits/release.yml`), with the same `QITS_SYSTEM_RUNNER_*` settings, exit codes, labels, container
 and volume names, state volume and wire protocol, so an installed Java runner
 rolls over onto a Go tag like onto any other (work item qits-4294).
 

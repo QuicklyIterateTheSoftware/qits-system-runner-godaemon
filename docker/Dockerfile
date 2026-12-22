@@ -4,8 +4,8 @@
 # `qits-system-runner` binary inside a container on its node, under docker's restart policy, with
 # the host's docker socket bind-mounted. The install script qits-system renders `docker run`s it,
 # and a runner rolls itself over by starting a successor from the next tag of the same image, so the
-# image name (qits/qits-system-runner), the binary's path, the entrypoint and the state directory are
-# the Java image's, unchanged.
+# the binary's path, the entrypoint and the state directory are the Java image's, unchanged. The image
+# name is its own, qits/qits-system-runner-go (see .config/qits/release.yml for why).
 #
 # Build from the repository root:
 #

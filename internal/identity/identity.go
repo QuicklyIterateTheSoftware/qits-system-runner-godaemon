@@ -27,8 +27,11 @@ const (
 	LabelRoot = protocol.LabelRoot
 	// NamePrefix prefixes every docker object name the runner makes.
 	NamePrefix = protocol.NamePrefix
-	// ImageRepository is the runner image's repository, below the registry.
-	ImageRepository = protocol.ImageRepository
+	// ImageRepository is this runner's image repository, below the registry. It is not
+	// protocol.ImageRepository (the Java runner's qits/qits-system-runner): the Go runner publishes
+	// under its own name during the staged rollout (.config/qits/release.yml), so its housekeeping
+	// keeps and removes only its own images and never a Java runner's.
+	ImageRepository = "qits/qits-system-runner-go"
 	// StateDir is where the state volume is mounted, the default of STATE_DIR.
 	StateDir = protocol.StateDir
 	// RegisterPath is the registration door, {id} the runner id.
@@ -119,7 +122,7 @@ func MustNodeName(runnerID, purposeWord string) string {
 	return n
 }
 
-// Image is <registry>/qits/qits-system-runner:<version>.
+// Image is <registry>/qits/qits-system-runner-go:<version>.
 func Image(registry, version string) string {
 	return strings.TrimRight(registry, "/") + "/" + ImageRepository + ":" + version
 }

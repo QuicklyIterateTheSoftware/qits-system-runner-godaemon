@@ -82,7 +82,7 @@ func (r *RunnerImages) SweepLeftovers(ctx context.Context) int {
 	return removed
 }
 
-// IsRunnerRepository is <registry>/qits/qits-system-runner, or the bare repository.
+// IsRunnerRepository is <registry>/qits/qits-system-runner-go (this runner's own, identity.ImageRepository), or the bare repository; never the Java runner's qits/qits-system-runner.
 func IsRunnerRepository(repository string) bool {
 	return repository == identity.ImageRepository || strings.HasSuffix(repository, "/"+identity.ImageRepository)
 }
