@@ -25,6 +25,7 @@ package fakedocker
 
 import (
 	"context"
+	"log/slog"
 	"regexp"
 	"sort"
 	"strings"
@@ -79,7 +80,7 @@ func New() *Fake {
 // and its Driver (integrations-golib's) over the same fake.
 func (f *Fake) Docker(deadline time.Duration) *runner.Docker {
 	d := runner.NewFakeDocker(Binary, deadline, f.Run)
-	d.Driver = docker.NewDriver(Binary, d.Namespace, func() string { return "" }, docker.WithRunner(driverRunner{f}))
+	d.Driver = docker.NewDriver(Binary, d.Namespace, func() string { return "" }, docker.WithRunner(driverRunner{f}), docker.WithLogger(slog.New(slog.DiscardHandler)))
 	return d
 }
 
