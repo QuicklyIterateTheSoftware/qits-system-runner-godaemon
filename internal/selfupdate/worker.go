@@ -91,6 +91,19 @@ func (w *worker) after(d time.Duration, job func()) *time.Timer {
 	return t
 }
 
+// cancel stops a timer after returned, so its job never queues; nil, or one
+// already due, is nothing.
+func (w *worker) cancel(t *time.Timer) {
+	if t == nil {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if t.Stop() && w.timers != nil {
+		delete(w.timers, t)
+	}
+}
+
 func (w *worker) stopped() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()

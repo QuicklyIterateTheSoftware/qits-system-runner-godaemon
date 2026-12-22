@@ -35,10 +35,13 @@ import (
 // SelfUpdate is the area's interface. The session calls it; see
 // session.Lifecycle, which wiring.lifecycle builds from this and housekeeping.
 type SelfUpdate interface {
-	// Upgrade starts the rollover: pull (sha256 nil when the server sent ""),
-	// wait for Quiescent, start the successor, watch for its Retire. The slot
-	// ledger is already draining. Runs on its own goroutine.
-	Upgrade(ctx context.Context, u protocol.Upgrade)
+	// Upgrade takes the host's pin. Another version starts the rollover: intake
+	// drains, then pull (sha256 nil when the server sent ""), wait for
+	// Quiescent, start the successor, watch for its Retire; it replaces a
+	// rollover to a third version that has no successor yet. Its own version
+	// calls a rollover without a successor off and serves intake again. Never
+	// blocks: the docker work runs on the Updater's own goroutine.
+	Upgrade(ctx context.Context, u protocol.Upgrade, intake runner.Intake)
 	// Retire reports whether a SUPERSEDED Retire ends this process: true with no
 	// upgrade asked for or with a successor running, false while an upgrade has
 	// no successor yet.
@@ -115,7 +118,8 @@ func WithClient(c ClientPair) Option { return func(u *Updater) { u.client = c } 
 // version is starting another container and getting out of its way. Docker's
 // restart policy supervises. Java: the toolkit's SelfUpdate and Decommission.leave.
 //
-//	Upgrade{version, image, sha256} -> (the ledger drains) pull under a throwaway login, check the digest
+//	Upgrade{version, image, sha256} -> intake drains; pull under a throwaway login, check the digest
+//	Upgrade{its own version}        -> a rollover with no successor yet is called off; intake serves
 //	the domain is quiescent         -> docker run the successor: own parameters, new image/name/label
 //	Retire within the watch         -> Leave (docker update --restart=no self), exit 0
 //	no Retire within the watch      -> docker rm -f the successor, stay draining, retry later
@@ -123,7 +127,10 @@ func WithClient(c ClientPair) Option { return func(u *Updater) { u.client = c } 
 // and, in the successor, after its first Ack: the predecessors go, then their images.
 //
 // All docker work of the rollover runs on one goroutine of its own, in order;
-// retries back off from 30 s to every ten minutes.
+// retries back off from 30 s to every ten minutes. There is one rollover at a
+// time and one retry chain: every new target, and every call-off, moves the
+// generation, stops the pending timers, and a job of an older generation that
+// is already due does nothing.
 type Updater struct {
 	env        runner.Env
 	docker     *runner.Docker
@@ -148,6 +155,14 @@ type Updater struct {
 	watch      *time.Timer
 	recheckDue bool
 	failures   int
+	// gen is the rollover's generation; every timer and attempt carries the one it was for.
+	gen     uint64
+	retryT  *time.Timer // the retry chain's next attempt, nil for none
+	recheck *time.Timer // the next look at quiescence, nil for none
+	// intake is the session's, handed in by the target's Upgrade; drained when
+	// this rollover has closed it, so a call-off knows to open it again.
+	intake  runner.Intake
+	drained bool
 }
 
 var _ SelfUpdate = (*Updater)(nil)
@@ -187,8 +202,9 @@ func str(p *string) string {
 }
 
 // Upgrade asks for u.Version. A repeat of the version under way (the host
-// sends one on every reconnect) changes nothing.
-func (u *Updater) Upgrade(ctx context.Context, up protocol.Upgrade) {
+// sends one on every reconnect) changes nothing; another version replaces a
+// rollover with no successor yet; its own version calls one off.
+func (u *Updater) Upgrade(ctx context.Context, up protocol.Upgrade, intake runner.Intake) {
 	who := identity.LogName
 	if !u.env.Settings.SelfUpdate {
 		u.log.Info(fmt.Sprintf("%s ignored an upgrade to %s: it is deployer-managed (%s=false), and its deployer, not the runner, replaces it",
@@ -208,6 +224,9 @@ func (u *Updater) Upgrade(ctx context.Context, up protocol.Upgrade) {
 	}
 	if err != nil {
 		u.log.Warn(fmt.Sprintf("%s cannot act on an Upgrade: %s; it stays draining", who, err))
+		if intake != nil {
+			intake.Drain()
+		}
 		return
 	}
 	if up.SHA256 != nil && strings.TrimSpace(*up.SHA256) == "" {
@@ -215,7 +234,7 @@ func (u *Updater) Upgrade(ctx context.Context, up protocol.Upgrade) {
 	}
 	version := *up.Version
 	if version == u.env.Version {
-		u.log.Info(fmt.Sprintf("%s was asked to upgrade to %s, which it already is", who, u.env.Version))
+		u.callOff()
 		return
 	}
 	u.mu.Lock()
@@ -229,6 +248,10 @@ func (u *Updater) Upgrade(ctx context.Context, up protocol.Upgrade) {
 		u.log.Info(fmt.Sprintf("%s ignored an upgrade to %s: its successor %s is taking over", who, version, name))
 		return
 	}
+	replaced := u.target
+	u.stopTimers()
+	u.gen++
+	gen := u.gen
 	target := up
 	u.target = &target
 	// The session's ctx ends with its socket; the rollover outlives a reconnect
@@ -236,8 +259,17 @@ func (u *Updater) Upgrade(ctx context.Context, up protocol.Upgrade) {
 	u.ctx = context.WithoutCancel(ctx)
 	u.pulled = false
 	u.failures = 0
+	if intake != nil {
+		u.intake = intake
+	}
 	u.mu.Unlock()
+	if replaced != nil {
+		u.log.Info(fmt.Sprintf("%s's rollover to %s is replaced by one to %s", who, *replaced.Version, version))
+	}
 	u.log.Info(fmt.Sprintf("%s upgrade to %s requested; draining", who, version))
+	// Intake closes as the Upgrade arrives. The rollover asks for it through
+	// drain, so the moment can move (to after a good pull) without the session.
+	u.drain(gen)
 	if u.self == "" {
 		u.log.Warn(fmt.Sprintf("%s is not running in a docker container, so it cannot start a successor; it stays draining until it is replaced by hand", who))
 		return
@@ -246,7 +278,64 @@ func (u *Updater) Upgrade(ctx context.Context, up protocol.Upgrade) {
 }
 
 // Poke: something that could let the rollover proceed happened.
-func (u *Updater) Poke() { u.work.execute(u.attempt) }
+func (u *Updater) Poke() { u.work.execute(func() { u.attempt(u.generation()) }) }
+
+func (u *Updater) generation() uint64 {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.gen
+}
+
+// drain closes the session's intake for the rollover of generation gen, once.
+// Under u.mu, so a call-off cannot serve between the check and the drain.
+func (u *Updater) drain(gen uint64) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if gen != u.gen || u.target == nil || u.intake == nil {
+		return
+	}
+	u.intake.Drain()
+	u.drained = true
+}
+
+// callOff is the pin back at this runner's own version: a rollover with no
+// successor yet stops (its timers, its target) and intake serves again; one
+// whose successor is starting goes on, as it is too late to stop.
+func (u *Updater) callOff() {
+	who, own := identity.LogName, u.env.Version
+	u.mu.Lock()
+	if u.target == nil {
+		u.mu.Unlock()
+		u.log.Info(fmt.Sprintf("%s was asked to upgrade to %s, which it already is", who, own))
+		return
+	}
+	pending := *u.target.Version
+	if u.successor != "" {
+		name := u.successor
+		u.mu.Unlock()
+		u.log.Warn(fmt.Sprintf("%s's pin is back at %s, but it is too late to call off the rollover to %s: its successor %s is taking over",
+			who, own, pending, name))
+		return
+	}
+	u.stopTimers()
+	u.gen++
+	u.target = nil
+	u.pulled = false
+	u.failures = 0
+	if u.drained && u.intake != nil {
+		u.intake.Serve()
+	}
+	u.drained = false
+	u.mu.Unlock()
+	u.log.Info(fmt.Sprintf("%s: the rollover to %s was called off: the pin is back at %s; it takes work again", who, pending, own))
+}
+
+// stopTimers drops the pending retry and quiescence look. Under u.mu.
+func (u *Updater) stopTimers() {
+	u.work.cancel(u.retryT)
+	u.work.cancel(u.recheck)
+	u.retryT, u.recheck, u.recheckDue = nil, nil, false
+}
 
 // Retire reports whether this process should leave now: yes when no upgrade
 // was ever asked for (an operator's retirement) or when its successor runs;
@@ -413,9 +502,11 @@ func awaitExit(ctx context.Context, d *runner.Docker, id string, wait, poll time
 	return state
 }
 
-func (u *Updater) attempt() {
+// attempt moves the rollover of generation gen on; one of an older generation
+// (replaced or called off since) does nothing.
+func (u *Updater) attempt(gen uint64) {
 	u.mu.Lock()
-	if u.target == nil || u.successor != "" || u.self == "" {
+	if gen != u.gen || u.target == nil || u.successor != "" || u.self == "" {
 		u.mu.Unlock()
 		return
 	}
@@ -424,12 +515,18 @@ func (u *Updater) attempt() {
 	who := identity.LogName
 	if !pulled {
 		if failure := u.pull(ctx, *up); failure != "" {
-			u.retry(up, failure)
+			u.retry(gen, up, failure)
 			return
 		}
 		u.mu.Lock()
-		u.pulled = true
+		current := gen == u.gen
+		if current {
+			u.pulled = true
+		}
 		u.mu.Unlock()
+		if !current {
+			return // replaced or called off while the pull ran
+		}
 		u.log.Info(fmt.Sprintf("%s pulled %s", who, *up.Image))
 	}
 	if u.work.stopped() {
@@ -437,11 +534,11 @@ func (u *Updater) attempt() {
 	}
 	if !u.isQuiescent() {
 		u.log.Debug(fmt.Sprintf("%s waits for its domain to be quiescent before starting %s", who, *up.Version))
-		u.schedule(up)
+		u.schedule(gen)
 		return
 	}
-	if failure := u.startSuccessor(ctx, *up); failure != "" {
-		u.retry(up, failure)
+	if failure := u.startSuccessor(ctx, gen, *up); failure != "" {
+		u.retry(gen, up, failure)
 	}
 }
 
@@ -458,37 +555,51 @@ func (u *Updater) isQuiescent() (q bool) {
 	return u.quiescent()
 }
 
-func (u *Updater) schedule(up *protocol.Upgrade) {
+func (u *Updater) schedule(gen uint64) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if u.target != up || u.recheckDue {
+	if gen != u.gen || u.recheckDue {
 		return
 	}
-	if u.work.after(u.timing.Poll, u.recheck) != nil {
-		u.recheckDue = true
+	var t *time.Timer
+	t = u.work.after(u.timing.Poll, func() {
+		u.mu.Lock()
+		if u.recheck == t {
+			u.recheck, u.recheckDue = nil, false
+		}
+		u.mu.Unlock()
+		u.attempt(gen)
+	})
+	if t != nil {
+		u.recheck, u.recheckDue = t, true
 	}
 }
 
-func (u *Updater) recheck() {
+// retry backs the rollover of generation gen off. The one retry chain: a
+// pending retry is replaced, never joined.
+func (u *Updater) retry(gen uint64, up *protocol.Upgrade, why string) {
 	u.mu.Lock()
-	u.recheckDue = false
-	u.mu.Unlock()
-	u.attempt()
-}
-
-func (u *Updater) retry(up *protocol.Upgrade, why string) {
-	u.mu.Lock()
-	if u.target != up {
+	if gen != u.gen || u.target != up {
 		u.mu.Unlock()
 		return
 	}
 	u.failures++
 	doubled := u.timing.FirstRetry << min(u.failures-1, 20)
 	delay := min(u.timing.MaxRetry, max(time.Millisecond, doubled))
+	u.work.cancel(u.retryT)
+	var t *time.Timer
+	t = u.work.after(delay, func() {
+		u.mu.Lock()
+		if u.retryT == t {
+			u.retryT = nil
+		}
+		u.mu.Unlock()
+		u.attempt(gen)
+	})
+	u.retryT = t
 	u.mu.Unlock()
 	u.log.Warn(fmt.Sprintf("%s could not roll over to %s: %s; still draining, retrying in %ds",
 		identity.LogName, *up.Version, why, max(1, int64(delay/time.Second))))
-	u.work.after(delay, u.attempt)
 }
 
 // pull pulls the image under the runner's own login and checks its digest when the host sent one.
@@ -528,7 +639,7 @@ func (u *Updater) verifyDigest(ctx context.Context, up protocol.Upgrade) string 
 	return "the pulled image is not " + expected + " (docker knows it as " + string(encoded) + ")"
 }
 
-func (u *Updater) startSuccessor(ctx context.Context, up protocol.Upgrade) string {
+func (u *Updater) startSuccessor(ctx context.Context, gen uint64, up protocol.Upgrade) string {
 	who := identity.LogName
 	inspectArgv, err := InspectSelf(u.docker.Argv, u.self)
 	if err != nil {
@@ -553,6 +664,10 @@ func (u *Updater) startSuccessor(ctx context.Context, up protocol.Upgrade) strin
 		return ""
 	}
 	u.mu.Lock()
+	if gen != u.gen {
+		u.mu.Unlock()
+		return "" // replaced or called off while its parameters were derived
+	}
 	// Recorded before the run, not after: the successor can say Hello, and the
 	// host send this process Retire, before docker run -d has even returned.
 	u.successor = name
@@ -738,7 +853,7 @@ func (u *Updater) timedOut() {
 		u.mu.Unlock()
 		return
 	}
-	name, up, ctx := u.successor, u.target, u.ctx
+	name, up, ctx, gen := u.successor, u.target, u.ctx, u.gen
 	u.successor = ""
 	u.watch = nil
 	u.mu.Unlock()
@@ -747,6 +862,6 @@ func (u *Updater) timedOut() {
 			u.log.Warn(fmt.Sprintf("%s could not remove its successor %s: %s", identity.LogName, name, gone.Detail()))
 		}
 	}
-	u.retry(up, fmt.Sprintf("its successor %s did not take over within %ds and was removed",
+	u.retry(gen, up, fmt.Sprintf("its successor %s did not take over within %ds and was removed",
 		name, int64(u.timing.Successor/time.Second)))
 }

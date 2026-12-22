@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -135,7 +136,7 @@ func TestARunnerOutsideAContainerLeavesWithoutDocker(t *testing.T) {
 	fake := newFakeDocker()
 	r := newRig(t, fake, "")
 	r.u.Leave(context.Background())
-	r.u.Upgrade(context.Background(), upgrade(next, nextImage, nil))
+	r.u.Upgrade(context.Background(), upgrade(next, nextImage, nil), nil)
 	time.Sleep(50 * time.Millisecond)
 	equal(t, 0, len(fake.allCalls()))
 	check(t, strings.Contains(r.said.String(), "cannot start a successor; it stays draining"), r.said.String())
@@ -146,7 +147,7 @@ func TestADeployerManagedRunnerIgnoresEveryUpgrade(t *testing.T) {
 	runnerContainer(fake)
 	r := newRig(t, fake, selfID)
 	r.u.env.Settings.SelfUpdate = false
-	r.u.Upgrade(context.Background(), upgrade(next, nextImage, nil))
+	r.u.Upgrade(context.Background(), upgrade(next, nextImage, nil), nil)
 	time.Sleep(100 * time.Millisecond)
 	equal(t, 0, len(fake.allCalls()))
 	check(t, strings.Contains(r.said.String(), "QITS_SYSTEM_RUNNER_SELF_UPDATE=false"), r.said.String())
@@ -154,16 +155,128 @@ func TestADeployerManagedRunnerIgnoresEveryUpgrade(t *testing.T) {
 	check(t, r.u.Retire(context.Background(), protocol.Retire{Reason: &reason}), "no upgrade was taken up")
 }
 
-func TestAnUpgradeToItsOwnVersionOrAnUnreadableOneChangesNothing(t *testing.T) {
+// With no rollover pending, an Upgrade to its own version is nothing to do, and
+// leaves intake alone; an unreadable one starts nothing and stays draining.
+func TestWithNothingPendingAnUpgradeToItsOwnVersionOrAnUnreadableOneChangesNothing(t *testing.T) {
 	fake := newFakeDocker()
 	r := newRig(t, fake, selfID)
-	r.u.Upgrade(context.Background(), upgrade(ownVersion, nextImage, nil))
-	r.u.Upgrade(context.Background(), upgrade("2;rm", nextImage, nil))
-	r.u.Upgrade(context.Background(), protocol.Upgrade{Version: protocol.Ptr(next)})
+	own, unreadable := &fakeIntake{}, &fakeIntake{}
+	r.u.Upgrade(context.Background(), upgrade(ownVersion, nextImage, nil), own)
+	r.u.Upgrade(context.Background(), upgrade("2;rm", nextImage, nil), unreadable)
+	r.u.Upgrade(context.Background(), protocol.Upgrade{Version: protocol.Ptr(next)}, unreadable)
 	time.Sleep(100 * time.Millisecond)
 	equal(t, 0, len(fake.allCalls()))
+	equal(t, [2]int32{0, 0}, own.counts(), "its own version touches intake not at all")
+	check(t, unreadable.draining(), "an unreadable Upgrade stays draining, as before")
+	check(t, strings.Contains(r.said.String(), "which it already is"), r.said.String())
 	reason := "x"
 	check(t, r.u.Retire(context.Background(), protocol.Retire{Reason: &reason}))
+}
+
+// fakeIntake is the session's intake: drains and serves counted.
+type fakeIntake struct{ drains, serves atomic.Int32 }
+
+func (i *fakeIntake) Drain()           { i.drains.Add(1) }
+func (i *fakeIntake) Serve()           { i.serves.Add(1) }
+func (i *fakeIntake) counts() [2]int32 { return [2]int32{i.drains.Load(), i.serves.Load()} }
+func (i *fakeIntake) draining() bool   { return i.drains.Load() > 0 && i.serves.Load() == 0 }
+
+// qits-4786: the pin moved to an image that was deleted and then back. The
+// rollover to the deleted tag is called off: no pull, no retry, intake serves.
+func TestAPinBackAtItsOwnVersionCallsAFailingRolloverOff(t *testing.T) {
+	fake := newFakeDocker()
+	fake.answer("pull", 1, "", "Error response from daemon: manifest unknown")
+	r := newRig(t, fake, selfID)
+	intake := &fakeIntake{}
+	r.u.Upgrade(context.Background(), upgrade(next, nextImage, nil), intake)
+	waitFor(t, "the failed rollover", func() bool { return strings.Contains(r.said.String(), "could not roll over to") })
+	check(t, intake.draining(), "the rollover drains intake")
+	r.u.Upgrade(context.Background(), upgrade(ownVersion, oldImage, nil), intake)
+	pulls := len(fake.callsOf("--config"))
+	time.Sleep(fast.MaxRetry + 2*fast.FirstRetry)
+	equal(t, pulls, len(fake.callsOf("--config")), "no pull after the call-off")
+	equal(t, 1, strings.Count(r.said.String(), "could not roll over to"), r.said.String())
+	check(t, strings.Contains(r.said.String(), "the rollover to "+next+" was called off: the pin is back at "+ownVersion), r.said.String())
+	equal(t, [2]int32{1, 1}, intake.counts(), "drained for the rollover, serving again after it")
+	reason := "x"
+	check(t, r.u.Retire(context.Background(), protocol.Retire{Reason: &reason}), "no upgrade is pending any more")
+	// The tag coming back is no longer this runner's business.
+	fake.answer("pull", 0, "", "")
+	time.Sleep(fast.MaxRetry)
+	equal(t, 0, len(detachedRuns(fake)))
+}
+
+// An Upgrade to a third version replaces the pending one: one retry chain, for
+// the new target only, its backoff from the start.
+func TestTwoUpgradesToDifferentVersionsLeaveExactlyOneRetryChain(t *testing.T) {
+	fake := newFakeDocker()
+	fake.answer("pull", 1, "", "Error response from daemon: manifest unknown")
+	third, thirdImage := "2026.1.3", "registry.example:5000/qits/qits-system-runner:2026.1.3"
+	var mu sync.Mutex
+	var thirdPulls []time.Time
+	fake.wrap = func(args []string, s docker.Separated) docker.Separated {
+		if len(args) == 2 && args[0] == "pull" && args[1] == thirdImage {
+			mu.Lock()
+			thirdPulls = append(thirdPulls, time.Now())
+			mu.Unlock()
+		}
+		return s
+	}
+	r := newRig(t, fake, selfID)
+	r.u.Upgrade(context.Background(), upgrade(next, nextImage, nil), nil)
+	waitFor(t, "the first failure", func() bool { return strings.Contains(r.said.String(), "could not roll over to "+next) })
+	pulledNext := func() int {
+		n := 0
+		for _, c := range fake.callsOf("--config") {
+			if c[len(c)-1] == nextImage {
+				n++
+			}
+		}
+		return n
+	}
+	r.u.Upgrade(context.Background(), upgrade(third, thirdImage, nil), nil)
+	before := pulledNext()
+	time.Sleep(time.Second)
+	check(t, strings.Contains(r.said.String(), "rollover to "+next+" is replaced by one to "+third), r.said.String())
+	equal(t, 1, strings.Count(r.said.String(), "could not roll over to "+next), r.said.String())
+	equal(t, before, pulledNext(), "the old target is never pulled again")
+	mu.Lock()
+	defer mu.Unlock()
+	// One chain from 100 ms doubling to 400 ms: about 0, .1, .3, .7 s in the second.
+	check(t, len(thirdPulls) >= 2 && len(thirdPulls) <= 5, "pulls of the new target", len(thirdPulls))
+	for i := 1; i < len(thirdPulls); i++ {
+		gap := thirdPulls[i].Sub(thirdPulls[i-1])
+		check(t, gap >= fast.FirstRetry*8/10, "two chains: pulls only", gap, "apart")
+	}
+}
+
+// Called off while it waits for quiescence: the look that was due starts nothing.
+func TestARolloverCalledOffWhileWaitingForQuiescenceStartsNoSuccessor(t *testing.T) {
+	fake := newFakeDocker()
+	runnerContainer(fake)
+	r := newRig(t, fake, selfID)
+	var quiet atomic.Bool
+	r.u.quiescent = quiet.Load
+	intake := &fakeIntake{}
+	r.u.Upgrade(context.Background(), upgrade(next, nextImage, nil), intake)
+	waitFor(t, "the pull", func() bool { return strings.Contains(r.said.String(), "pulled "+nextImage) })
+	r.u.Upgrade(context.Background(), upgrade(ownVersion, oldImage, nil), intake)
+	quiet.Store(true)
+	time.Sleep(5 * fast.Poll)
+	equal(t, 0, len(detachedRuns(fake)))
+	equal(t, [2]int32{1, 1}, intake.counts())
+}
+
+// A successor already starting is not called off: too late, said so.
+func TestAPinBackAtItsOwnVersionIsTooLateOnceTheSuccessorStarts(t *testing.T) {
+	fake := newFakeDocker()
+	runnerContainer(fake)
+	r := rollOver(t, fake, nil, func() bool { return len(detachedRuns(fake)) > 0 })
+	intake := &fakeIntake{}
+	r.u.Upgrade(context.Background(), upgrade(ownVersion, oldImage, nil), intake)
+	check(t, strings.Contains(r.said.String(), "too late to call off the rollover to "+next), r.said.String())
+	check(t, r.u.Successor() != "", "the successor is still watched")
+	equal(t, [2]int32{0, 0}, intake.counts())
 }
 
 func TestTheSuccessorRemovesItsPredecessorsImageOnceTheContainerIsGone(t *testing.T) {
@@ -273,7 +386,7 @@ func rollOver(t *testing.T, fake *fakeDocker, seam func(context.Context) runner.
 	t.Helper()
 	r := newRig(t, fake, selfID)
 	r.u.networking = seam
-	r.u.Upgrade(context.Background(), upgrade(next, nextImage, nil))
+	r.u.Upgrade(context.Background(), upgrade(next, nextImage, nil), nil)
 	waitFor(t, "the rollover", until)
 	return r
 }
@@ -410,7 +523,7 @@ func TestASuccessorThatDoesNotTakeOverIsRemovedAndTheRolloverRetried(t *testing.
 	timing := fast
 	timing.Successor = 200 * time.Millisecond
 	r := newRig(t, fake, selfID, WithTiming(timing))
-	r.u.Upgrade(context.Background(), upgrade(next, nextImage, nil))
+	r.u.Upgrade(context.Background(), upgrade(next, nextImage, nil), nil)
 	waitFor(t, "a second successor", func() bool { return len(detachedRuns(fake)) >= 2 })
 	check(t, strings.Contains(r.said.String(), "did not take over within 0s and was removed"), r.said.String())
 	equal(t, 1, len(fake.callsOf("--config")), "pulled once; a retry does not pull again")
@@ -423,7 +536,7 @@ func TestARetireIsActedOnOnlyWithItsSuccessorRunning(t *testing.T) {
 	r := newRig(t, fake, selfID)
 	var quiet atomic.Bool
 	r.u.quiescent = quiet.Load
-	r.u.Upgrade(context.Background(), upgrade(next, nextImage, nil))
+	r.u.Upgrade(context.Background(), upgrade(next, nextImage, nil), nil)
 	waitFor(t, "the pull", func() bool { return len(fake.callsOf("--config")) > 0 })
 	reason := "superseded"
 	check(t, !r.u.Retire(context.Background(), protocol.Retire{Reason: &reason}), "no successor yet")
@@ -433,8 +546,8 @@ func TestARetireIsActedOnOnlyWithItsSuccessorRunning(t *testing.T) {
 	waitFor(t, "the successor", func() bool { return len(detachedRuns(fake)) > 0 })
 	check(t, r.u.Retire(context.Background(), protocol.Retire{Reason: &reason}))
 	// A repeat of the same Upgrade (the host sends one on every reconnect) changes nothing.
-	r.u.Upgrade(context.Background(), upgrade(next, nextImage, nil))
-	r.u.Upgrade(context.Background(), upgrade("2026.1.3", nextImage, nil))
+	r.u.Upgrade(context.Background(), upgrade(next, nextImage, nil), nil)
+	r.u.Upgrade(context.Background(), upgrade("2026.1.3", nextImage, nil), nil)
 	time.Sleep(100 * time.Millisecond)
 	equal(t, 1, len(detachedRuns(fake)))
 }
@@ -445,7 +558,7 @@ func TestAHaltedRolloverStartsNoSuccessor(t *testing.T) {
 	r := newRig(t, fake, selfID)
 	var quiet atomic.Bool
 	r.u.quiescent = quiet.Load
-	r.u.Upgrade(context.Background(), upgrade(next, nextImage, nil))
+	r.u.Upgrade(context.Background(), upgrade(next, nextImage, nil), nil)
 	waitFor(t, "the pull", func() bool { return len(fake.callsOf("--config")) > 0 })
 	r.u.Halt()
 	check(t, r.u.AwaitHalted(5*time.Second))

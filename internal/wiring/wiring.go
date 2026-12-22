@@ -277,7 +277,9 @@ type lifecycle struct {
 	hk housekeeping.Housekeeping
 }
 
-func (l lifecycle) Upgrade(ctx context.Context, u protocol.Upgrade)    { l.su.Upgrade(ctx, u) }
+func (l lifecycle) Upgrade(ctx context.Context, u protocol.Upgrade, intake runner.Intake) {
+	l.su.Upgrade(ctx, u, intake)
+}
 func (l lifecycle) Retire(ctx context.Context, r protocol.Retire) bool { return l.su.Retire(ctx, r) }
 func (l lifecycle) Leave(ctx context.Context)                          { l.su.Leave(ctx) }
 

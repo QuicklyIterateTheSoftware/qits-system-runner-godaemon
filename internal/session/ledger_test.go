@@ -150,3 +150,21 @@ func TestADrainingRunnerNeverReservesAgain(t *testing.T) {
 	check(t, r.OnBacklog(9), false, "backlog")
 	check(t, r.Draining(), true, "draining")
 }
+
+func TestARolloverCalledOffServesAgainButADrainForGoodStays(t *testing.T) {
+	var r Ledger
+	r.OnAck(2)
+	r.Rollover().Drain()
+	check(t, r.OnBacklog(3), false, "no Reserve while the rollover is under way")
+	check(t, r.Draining(), true, "draining")
+	r.Rollover().Serve()
+	check(t, r.Draining(), false, "serving")
+	check(t, r.OnBacklog(3), true, "a Reserve once it is called off")
+
+	var g Ledger
+	g.OnAck(2)
+	g.Drain()
+	g.Rollover().Serve()
+	check(t, g.Draining(), true, "a drain for good is not the rollover's to undo")
+	check(t, g.OnBacklog(3), false, "backlog")
+}
