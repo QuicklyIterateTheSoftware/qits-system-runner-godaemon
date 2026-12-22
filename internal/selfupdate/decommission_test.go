@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"qits.wohlben.eu/qits-integrations-golib/docker"
+
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/runner"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/settings"
 )
@@ -277,4 +279,26 @@ func TestADecommissionOutsideAContainerRemovesNothingButTheClient(t *testing.T) 
 	r.u.Decommission(context.Background(), nil)
 	equal(t, 0, len(f.allCalls()))
 	check(t, strings.Contains(r.said.String(), "there is no container to remove"), r.said.String())
+}
+
+// The session's ctx is the socket's, which a RUNNER_DELETED close is ending
+// as the decommission runs: the decommission goes ahead regardless.
+func TestADecommissionOutlivesTheSessionsContext(t *testing.T) {
+	f := newFakeDocker()
+	r := newRig(t, f, selfID)
+	doc, _ := json.Marshal([]any{map[string]any{"Id": selfID, "Image": "sha256:own"}})
+	f.answerFor("inspect", selfID, 0, string(doc), "")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	seen := []error{}
+	r.u.docker = runner.NewFakeDocker("docker", 10*time.Second, func(c context.Context, argv []string, d time.Duration) docker.Separated {
+		seen = append(seen, c.Err())
+		return f.run(c, argv, d)
+	})
+	r.u.Decommission(ctx, nil)
+	r.u.Leave(ctx)
+	check(t, len(seen) == 4, f.allCalls())
+	for _, err := range seen {
+		check(t, err == nil, "a docker call was handed the session's ended ctx")
+	}
 }

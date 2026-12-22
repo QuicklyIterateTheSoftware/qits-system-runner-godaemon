@@ -26,6 +26,9 @@ import (
 // remove the volume it has mounted, hence the helper. Never panics; every
 // failure is logged and the process exits regardless.
 func (u *Updater) Decommission(ctx context.Context, teardown []runner.TeardownItem) {
+	// The session's ctx: on a RUNNER_DELETED close its socket is going away as
+	// this runs. Every docker call is under its own deadline.
+	ctx = context.WithoutCancel(ctx)
 	who := identity.LogName
 	stateDir := u.env.Settings.StateDir
 	if err := os.Remove(filepath.Join(stateDir, session.ClientFile)); err != nil && !errors.Is(err, fs.ErrNotExist) {

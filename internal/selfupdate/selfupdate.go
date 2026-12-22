@@ -214,6 +214,8 @@ func (u *Updater) Upgrade(ctx context.Context, up protocol.Upgrade) {
 	}
 	target := up
 	u.target = &target
+	// The session's ctx ends with its socket; the rollover outlives a reconnect
+	// (Java pokes it on a close). Every docker call is under its own deadline.
 	u.ctx = context.WithoutCancel(ctx)
 	u.pulled = false
 	u.failures = 0
@@ -259,6 +261,7 @@ func (u *Updater) Leave(ctx context.Context) {
 	if u.self == "" {
 		return
 	}
+	ctx = context.WithoutCancel(ctx) // the session's: it may be closing as this runs
 	argv, err := NoRestart(u.docker.Argv, u.self)
 	if err != nil {
 		u.log.Warn(fmt.Sprintf("%s could not take its own restart policy away: %s", identity.LogName, err))
@@ -277,6 +280,8 @@ func (u *Updater) RemovePredecessors(ctx context.Context) {
 	if !u.swept.CompareAndSwap(false, true) {
 		return
 	}
+	// The session's ctx: a socket that drops must not cut the once-per-process sweep short.
+	ctx = context.WithoutCancel(ctx)
 	who := identity.LogName
 	argv, err := PsProcess(u.docker.Argv, u.runnerID)
 	if err != nil {
