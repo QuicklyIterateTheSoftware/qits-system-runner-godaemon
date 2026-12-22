@@ -112,6 +112,16 @@ type Containers struct {
 	known      map[string]Seen
 	unanswered map[string]int64
 	asked      int64
+	// changing is, per lease, how many changes of its container run now;
+	// changed is the seq at which its last change ended (qits-4383, Java:
+	// LeaseContainers.changing/changed). A listing is unsettled for a lease
+	// that changes now, or whose change ended after the listing began.
+	changing map[string]int
+	changed  map[string]uint64
+	seq      uint64
+	// lists is the seq at which each listing under way began, to keep the
+	// changed marks they still need.
+	lists map[uint64]int
 }
 
 // New is the reads of targetID's lease containers through d.
@@ -129,6 +139,84 @@ func New(targetID string, d *runner.Docker, log *slog.Logger) *Containers {
 			"\"}}|" + NetworksFormat + "|{{.HostConfig.Memory}}",
 		known:      map[string]Seen{},
 		unanswered: map[string]int64{},
+		changing:   map[string]int{},
+		changed:    map[string]uint64{},
+		lists:      map[uint64]int{},
+	}
+}
+
+// Changing is said before the container of leaseID is made, replaced, started
+// or removed (qits-4383): a listing meanwhile answers it as last read, and
+// does not ask docker, which answers no inspect while it starts or stops it;
+// and one the runner stops to replace or end it has not exited.
+func (c *Containers) Changing(leaseID string) {
+	c.mu.Lock()
+	c.changing[leaseID]++
+	c.mu.Unlock()
+}
+
+// Settled is said after it, whatever came of it: a listing that began before
+// this moment answers the lease as last read too, as what it read may be the
+// middle of the change.
+func (c *Containers) Settled(leaseID string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.unchange(leaseID)
+	c.seq++
+	c.changed[leaseID] = c.seq
+}
+
+// Unchanged is said instead of Settled when nothing was changed after all.
+func (c *Containers) Unchanged(leaseID string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.unchange(leaseID)
+}
+
+func (c *Containers) unchange(leaseID string) {
+	if c.changing[leaseID] <= 1 {
+		delete(c.changing, leaseID)
+	} else {
+		c.changing[leaseID]--
+	}
+}
+
+// Unsettled reports whether the container of leaseID is being changed now.
+func (c *Containers) Unsettled(leaseID string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.changing[leaseID] > 0
+}
+
+// unsettled is Unsettled, or changed since the listing that began at since. Under mu.
+func (c *Containers) unsettled(leaseID string, since uint64) bool {
+	return c.changing[leaseID] > 0 || c.changed[leaseID] > since
+}
+
+// begin is a listing's start; the returned func is its end, which forgets
+// every changed mark no listing under way needs any more.
+func (c *Containers) begin() (uint64, func()) {
+	c.mu.Lock()
+	since := c.seq
+	c.lists[since]++
+	c.mu.Unlock()
+	return since, func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.lists[since] <= 1 {
+			delete(c.lists, since)
+		} else {
+			c.lists[since]--
+		}
+		oldest := c.seq
+		for at := range c.lists {
+			oldest = min(oldest, at)
+		}
+		for id, at := range c.changed {
+			if at <= oldest && c.changing[id] == 0 {
+				delete(c.changed, id)
+			}
+		}
 	}
 }
 
@@ -199,7 +287,19 @@ func (c *Containers) Exists(ctx context.Context, name string) (bool, error) {
 // rest is answered that way without being asked, and those that did not answer
 // are asked last next time. An error when docker did not answer the listing or
 // refused an inspect: never read as an empty node.
+//
+// A container that is being changed (Changing), or was since the listing
+// began, is answered as last read too, and not asked (qits-4383): what docker
+// says of it then may be the middle of the change, a container stopped to be
+// replaced read as exited.
 func (c *Containers) List(ctx context.Context) ([]Seen, error) {
+	since, end := c.begin()
+	defer end()
+	unsettled := func(leaseID string) bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.unsettled(leaseID, since)
+	}
 	lines, err := c.ps(ctx, identity.WorkLabel(), "{{.ID}}|{{.State}}|{{.Label \""+identity.WorkLabel()+"\"}}")
 	if err != nil {
 		return nil, err
@@ -224,6 +324,14 @@ func (c *Containers) List(ctx context.Context) ([]Seen, error) {
 	var seen []Seen
 	silent := 0
 	for _, id := range ids {
+		if fields := listed[id]; len(fields) > 2 && unsettled(value(fields[2])) {
+			s, err := c.notAnswered(id, fields)
+			if err != nil {
+				return nil, err
+			}
+			seen = append(seen, s)
+			continue
+		}
 		if silent < UnansweredMax {
 			argv, err := c.InspectArgv(id)
 			if err != nil {
@@ -238,6 +346,18 @@ func (c *Containers) List(ctx context.Context) ([]Seen, error) {
 				ok := false
 				if r.OK() {
 					read, ok = Parse(strings.TrimSpace(r.Stdout))
+				}
+				if ok && unsettled(read.LeaseID) {
+					// its change began while docker answered: as last read, with what it said of running
+					c.mu.Lock()
+					delete(c.unanswered, id)
+					c.mu.Unlock()
+					s, err := c.notAnswered(id, []string{id, read.Status, read.LeaseID})
+					if err != nil {
+						return nil, err
+					}
+					seen = append(seen, s)
+					continue
 				}
 				c.mu.Lock()
 				delete(c.unanswered, id)

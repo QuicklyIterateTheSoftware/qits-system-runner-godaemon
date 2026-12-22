@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +21,7 @@ import (
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/slots"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/volumes"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/runner"
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/statefile"
 )
 
 const (
@@ -107,6 +109,56 @@ type Launcher struct {
 	found          map[string]foundContainer
 	replacing      map[string]bool
 	kept           map[string]keptPreparer
+
+	// marks keeps replacing across a restart (qits-4383): a container this
+	// process stopped to replace it, cut off before its removal, is not its
+	// lease's exit to the next one either. No path: kept in memory alone.
+	marks   statefile.File
+	marksMu sync.Mutex
+}
+
+// ReplacingFile is the state file that keeps the leases whose container is
+// being replaced, one lease id a line (qits-4383).
+const ReplacingFile = "lease-replacements"
+
+// loadReplacing takes over the marks a runner before this one left.
+func (l *Launcher) loadReplacing() {
+	text, ok := l.marks.Read()
+	if !ok || l.marks.Path == "" {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, id := range strings.Fields(text) {
+		if _, err := l.names.Container(id); err == nil {
+			l.replacing[id] = true
+		}
+	}
+}
+
+// saveReplacing writes the marks; a failure is logged, never the lease's.
+func (l *Launcher) saveReplacing() {
+	if l.marks.Path == "" {
+		return
+	}
+	l.marksMu.Lock()
+	defer l.marksMu.Unlock()
+	l.mu.Lock()
+	ids := make([]string, 0, len(l.replacing))
+	for id := range l.replacing {
+		ids = append(ids, id)
+	}
+	l.mu.Unlock()
+	sort.Strings(ids)
+	var err error
+	if len(ids) == 0 {
+		err = l.marks.Remove()
+	} else {
+		err = l.marks.Write(strings.Join(ids, "\n"))
+	}
+	if err != nil {
+		l.log.Warn("system-runner could not keep which leases it replaces: " + err.Error())
+	}
 }
 
 func outcome(state protocol.LeaseState, detail string, silent bool) Outcome {
@@ -177,7 +229,14 @@ func (l *Launcher) MemoryGeneration(leaseID string, limitBytes *int64) *int64 {
 // Retain forgets every record of the leases not in running (qits-3983).
 func (l *Launcher) Retain(running map[string]bool) {
 	l.mu.Lock()
-	defer l.mu.Unlock()
+	marked := len(l.replacing)
+	defer func() {
+		forgot := len(l.replacing) != marked
+		l.mu.Unlock()
+		if forgot {
+			l.saveReplacing()
+		}
+	}()
 	for _, m := range []map[string]bool{l.awaitingMirror, l.retry, l.replacing} {
 		for id := range m {
 			if !running[id] {
@@ -224,6 +283,43 @@ func (l *Launcher) Kept(leaseID string) bool {
 	defer l.mu.Unlock()
 	_, ok := l.kept[leaseID]
 	return ok
+}
+
+// changes tells the listings that the lease's container is made, started,
+// replaced or removed now, until the returned func is called (qits-4383):
+// what a listing reads of it meanwhile may be the middle of the change.
+func (l *Launcher) changes(leaseID string) func() {
+	l.containers.Changing(leaseID)
+	var once sync.Once
+	return func() { once.Do(func() { l.containers.Settled(leaseID) }) }
+}
+
+// Replaces reports whether entry asks for another container than seen: when
+// that one has exited, it was stopped to be replaced, maybe by the runner
+// before this one, and its exit is not the lease's (qits-4383). Java:
+// LeaseLauncher.replaces.
+func (l *Launcher) Replaces(entry protocol.LeaseEntry, seen containers.Seen) bool {
+	if entry.Desired != protocol.DesiredRunning || entry.Spec == nil {
+		return false
+	}
+	policy := slots.For(entry)
+	if policy == nil {
+		return false // nor would it be replaced: the entry fails
+	}
+	workVolume, err := l.WorkVolumeOf(entry)
+	if err != nil {
+		return false
+	}
+	return deref(entry.SpecHash) != seen.SpecHash || l.mountsOf(entry, policy, workVolume) != seen.Mounts ||
+		entry.Generation != seen.Generation
+}
+
+// mountsOf is the mounts label of entry's container. qits-3510: the spec's
+// mount policy is in it too, only when it has one.
+func (l *Launcher) mountsOf(entry protocol.LeaseEntry, policy *slots.Policy, workVolume string) string {
+	shape := volumes.Shape{Type: policy.Type, Preparer: policy.Preparer(), AgentVolumes: policy.AgentVolumes(),
+		WorkVolume: policy.WorkVolume}
+	return l.volumes.MountsHash(shape, workVolume, entry.Spec.MountPolicy)
 }
 
 // Replacing reports whether the lease's container is being replaced, so that its exit is not the lease's.
@@ -287,7 +383,13 @@ func (l *Launcher) setApplied(entry protocol.LeaseEntry, bytes int64) {
 // removed forgets what was kept of a lease's container that is gone.
 func (l *Launcher) removed(leaseID string) {
 	l.mu.Lock()
-	defer l.mu.Unlock()
+	marked := l.replacing[leaseID]
+	defer func() {
+		l.mu.Unlock()
+		if marked {
+			l.saveReplacing()
+		}
+	}()
 	delete(l.applied, leaseID)
 	delete(l.held, leaseID)
 	delete(l.retry, leaseID)
@@ -343,10 +445,7 @@ func (l *Launcher) run(ctx context.Context, entry protocol.LeaseEntry, images pr
 		// docker did not say whether there is a container, let alone that the lease cannot run
 		return l.silent(leaseID, err.Error(), false)
 	}
-	// qits-3510: the spec's mount policy is in the mounts label too, only when it has one
-	shape := volumes.Shape{Type: policy.Type, Preparer: policy.Preparer(), AgentVolumes: policy.AgentVolumes(),
-		WorkVolume: policy.WorkVolume}
-	mounts := l.volumes.MountsHash(shape, workVolume, entry.Spec.MountPolicy)
+	mounts := l.mountsOf(entry, policy, workVolume)
 	l.mu.Lock()
 	replacing := l.replacing[leaseID]
 	l.mu.Unlock()
@@ -388,8 +487,14 @@ func (l *Launcher) run(ctx context.Context, entry protocol.LeaseEntry, images pr
 		var gone string
 		replace := func() {
 			l.mu.Lock()
+			marked := l.replacing[leaseID]
 			l.replacing[leaseID] = true
 			l.mu.Unlock()
+			if !marked {
+				l.saveReplacing()
+			}
+			settle := l.changes(leaseID)
+			defer settle()
 			gone = l.stopAndRemove(ctx, driver, name, deadline)
 		}
 		if policy.Preparer() && seen.Running() && !seen.Goes() && !replacing {
@@ -496,7 +601,10 @@ func (l *Launcher) resume(ctx context.Context, entry protocol.LeaseEntry, policy
 	_, ours := l.unstarted[leaseID]
 	l.mu.Unlock()
 	if ours {
-		if notUp := l.start(ctx, leaseID, name, policy.BuildNetwork, l.docker.Driver, l.docker.Deadline); notUp != "" {
+		settle := l.changes(leaseID)
+		notUp := l.start(ctx, leaseID, name, policy.BuildNetwork, l.docker.Driver, l.docker.Deadline)
+		settle()
+		if notUp != "" {
 			return l.unable(leaseID, notUp, true), true
 		}
 		l.log.Info(fmt.Sprintf("system-runner started lease %s, whose container it had made before", leaseID))
@@ -791,6 +899,9 @@ func (l *Launcher) End(ctx context.Context, leaseID string) Outcome {
 		// it goes whatever its state is: waiting for that would keep its memory, which nobody counts
 		l.log.Debug(fmt.Sprintf("system-runner ends lease %s without a look at it: %s", leaseID, err.Error()))
 	}
+	// a container stopped to end its lease has not exited by itself (qits-4383)
+	settle := l.changes(leaseID)
+	defer settle()
 	if err != nil || there {
 		if gone := l.stopAndRemove(ctx, l.docker.Driver, name, l.docker.Deadline); gone != "" {
 			return l.silent(leaseID, gone, false)
@@ -1007,8 +1118,10 @@ func (l *Launcher) create(ctx context.Context, entry protocol.LeaseEntry, policy
 		}
 		run = applied
 	}
-	if notUp := l.launch(ctx, leaseID, run, name, labels, policy.Lifecycle(), views, nested, build != nil, driver,
-		deadline); notUp != "" {
+	settle := l.changes(leaseID)
+	notUp := l.launch(ctx, leaseID, run, name, labels, policy.Lifecycle(), views, nested, build != nil, driver, deadline)
+	settle()
+	if notUp != "" {
 		return l.unable(leaseID, notUp, true)
 	}
 	// qits-3983: created with the entry's memory, so docker holds it at that entry's generation

@@ -88,6 +88,15 @@ const (
 	laneSignIn      = "signin"
 )
 
+// finishes reports whether a lane's running job is let finish when the
+// process ends (qits-4383): a lease's convergence, a work volume's making and
+// a purge. Cut between a container's stop and its removal, a lease would read
+// as exited to the next runner; between create and start, it waits a docker
+// deadline; in a purge, a checkout is left half removed.
+func finishes(key string) bool {
+	return strings.HasPrefix(key, "lease/") || key == laneWorkVolumes || key == lanePurge
+}
+
 // LeaseLane is lease id's convergence lane.
 func LeaseLane(id runner.LeaseID) string { return "lease/" + string(id) }
 
@@ -142,7 +151,7 @@ func New(ctx context.Context, env runner.Env, a Areas, timing Timing) *Dispatche
 	log := env.Logger("dispatch")
 	d := &Dispatcher{
 		env: env, a: a, timing: timing, log: log,
-		lanes:     lanes.New(ctx, lanes.WithLogger(log)),
+		lanes:     lanes.New(ctx, lanes.WithLogger(log), lanes.WithFinishing(finishes)),
 		entries:   map[runner.LeaseID]protocol.LeaseEntry{},
 		settled:   map[runner.LeaseID]uint64{},
 		outcomes:  map[runner.LeaseID]leases.Outcome{},
@@ -427,10 +436,25 @@ func (d *Dispatcher) OnDecommission(ctx context.Context, _ runner.Session) {
 	d.a.Leases.StopAll(ctx)
 }
 
-// Close stops the dispatcher's lanes and ticks (process exit).
+// Close stops the dispatcher's lanes and ticks (process exit). The work a
+// lease, work volume or purge lane is at is let finish, for one docker
+// deadline at most or until ctx ends, and none begins another (qits-4383, Java:
+// SystemRunnerDomain.finish): a hand-over or a SIGTERM must not leave a lease's
+// container stopped and not made again. After a decommission everything goes
+// at once.
 func (d *Dispatcher) Close(ctx context.Context) {
 	d.closing.Store(true)
-	d.stop()
+	d.stopOnce.Do(func() { close(d.stopTicks) })
+	if !d.decommissioning.Load() {
+		grace := d.env.Settings.DockerTimeout
+		if grace <= 0 {
+			grace = 2 * time.Minute
+		}
+		if !d.lanes.Finish(ctx, grace) {
+			d.log.Warn(fmt.Sprintf("system-runner exits while it works on %v", d.lanes.Running()))
+		}
+	}
+	d.lanes.Close()
 	d.lanes.Wait(ctx)
 	d.a.Leases.Close()
 	d.a.SignIns.Stop()
@@ -787,14 +811,24 @@ func (d *Dispatcher) pruneSettled(s runner.Session, began uint64) {
 	}
 }
 
+// noEstateYet is why an exited container is STARTING before the first estate.
+const noEstateYet = "its container has exited; the estate is to say whether its lease is over"
+
 func (d *Dispatcher) inventoryOf(ctx context.Context, look leases.Look) protocol.Inventory {
 	reports := d.a.Facts.Enrich(ctx, slices.Clone(look.Leases))
 	d.mu.Lock()
+	noEstate := d.estate == nil
 	seen := map[string]bool{}
 	for i := range reports {
 		id := runner.LeaseID(reports[i].LeaseID)
 		seen[reports[i].LeaseID] = true
 		o, ok := d.outcomes[id]
+		if noEstate && reports[i].State == protocol.LeaseExited {
+			// qits-4383: the runner before this one may have stopped it to
+			// replace it, and qits-system takes an exit as final; the estate says
+			reports[i].State, reports[i].ExitCode, reports[i].OOMKilled = protocol.LeaseStarting, nil, nil
+			reports[i].Detail = protocol.Ptr(noEstateYet)
+		}
 		switch {
 		case ok && o.Failed:
 			reports[i].State = protocol.LeaseFailed

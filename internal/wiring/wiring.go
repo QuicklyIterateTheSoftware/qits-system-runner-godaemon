@@ -256,9 +256,16 @@ func (r *Runner) Run(ctx context.Context) int {
 		defer r.SlowCalls.Close()
 	}
 	code := r.Runtime.Run(ctx)
+	// the work under way is let finish for one docker deadline (qits-4383)
+	finish := r.Env.Settings.DockerTimeout
+	if finish <= 0 {
+		finish = 2 * time.Minute
+	}
+	closeCtx, cancelClose := context.WithTimeout(context.Background(), finish+10*time.Second)
+	defer cancelClose()
+	r.Dispatcher.Close(closeCtx)
 	stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	r.Dispatcher.Close(stopCtx)
 	r.Shipper.Stop(stopCtx)
 	return code
 }
