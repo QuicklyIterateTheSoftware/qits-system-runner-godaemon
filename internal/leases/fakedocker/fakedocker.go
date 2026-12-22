@@ -75,9 +75,20 @@ func New() *Fake {
 	}
 }
 
-// Docker is a runner docker over this fake, with deadline as its default.
+// Docker is a runner docker over this fake, with deadline as its default,
+// and its Driver (integrations-golib's) over the same fake.
 func (f *Fake) Docker(deadline time.Duration) *runner.Docker {
-	return runner.NewFakeDocker(Binary, deadline, f.Run)
+	d := runner.NewFakeDocker(Binary, deadline, f.Run)
+	d.Driver = docker.NewDriver(Binary, d.Namespace, func() string { return "" }, docker.WithRunner(driverRunner{f}))
+	return d
+}
+
+// driverRunner is the driver's process seam over the fake: stdout then stderr, as one output.
+type driverRunner struct{ f *Fake }
+
+func (r driverRunner) Run(ctx context.Context, argv []string, _ map[string]string, timeout time.Duration, _ int) docker.Result {
+	s := r.f.Run(ctx, argv, timeout)
+	return docker.Result{ExitCode: s.ExitCode, Output: s.Stdout + s.StderrTail, TimedOut: s.TimedOut}
 }
 
 // OnStart calls fn at the start of every call, outside the fake's lock.
