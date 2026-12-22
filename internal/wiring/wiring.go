@@ -49,9 +49,30 @@ func newHousekeeping(env runner.Env, l leases.Leases, passes []runner.Housekeepi
 	return housekeeping.New(env, passes, opts)
 }
 
-func newBuildPlane(env runner.Env) buildplane.BuildPlane { return buildplane.NewStub(env) }
+func newBuildPlane(env runner.Env, e edge.Edge) buildplane.BuildPlane {
+	bp, err := buildplane.New(env, buildplane.ResolversOf(e)) // the builder resolves through edge's SteadyResolvers
+	if err != nil {
+		env.Log.Error("system-runner cannot start its build plane: " + err.Error())
+		return buildplane.NewStub(env)
+	}
+	return bp
+}
 
-func newNodeMirror(env runner.Env) nodemirror.NodeMirror { return nodemirror.NewStub(env) }
+func newNodeMirror(env runner.Env, bp buildplane.BuildPlane, registry nodemirror.Registry) nodemirror.NodeMirror {
+	o := nodemirror.Options{Registry: registry}
+	if p, ok := bp.(nodemirror.Plane); ok {
+		o.Plane = p
+	}
+	nm, err := nodemirror.New(env, o)
+	if err != nil {
+		env.Log.Error("system-runner cannot start its node mirror: " + err.Error())
+		return nodemirror.NewStub(env)
+	}
+	if a, ok := bp.(*buildplane.Area); ok {
+		a.UseImageCache(nm) // qits-3005: the builder pulls through the mirror's image cache
+	}
+	return nm
+}
 
 func newEdge(env runner.Env) edge.Edge { return edge.New(env, edge.Options{}) }
 
@@ -59,9 +80,15 @@ func newSignIns(env runner.Env, registry signin.Registry) signin.SignIns {
 	return signin.New(env, signin.Options{Registry: registry})
 }
 
-func newFacts(env runner.Env, shipper otlp.Shipper) facts.Facts {
-	nr, _ := shipper.(facts.NodeRecorder) // the node's kernel and docker records ship with the runner's logs
-	return facts.New(env, facts.Options{Records: nr})
+func newFacts(env runner.Env, shipper otlp.Shipper, bp buildplane.BuildPlane) facts.Facts {
+	o := facts.Options{}
+	o.Records, _ = shipper.(facts.NodeRecorder) // the node's kernel and docker records ship with the runner's logs
+	if a, ok := bp.(*buildplane.Area); ok {
+		// qits-3739: a kill inside the builder is credited to the image build; qits-3957: its budget.
+		o.Builder = func() string { return a.BuilderID(context.Background()) }
+		o.Budget = func() (int64, int, bool) { b := a.Budget(); return b.MemoryBytes, b.Width, true }
+	}
+	return facts.New(env, o)
 }
 
 func newOtlp(env runner.Env) otlp.Shipper { return otlp.New(env, otlp.Options{}) }
@@ -162,16 +189,20 @@ func Build(ctx context.Context, s settings.Settings, r settings.Runner, o Option
 	}
 	e := newEdge(env)
 	shipper := newOtlp(env)
-	f := newFacts(env, shipper)
 	// The leases pull their images with the runner's own client pair, as the self-update does.
 	registry := selfupdate.NewRegistryLogin(dockerHandle, selfupdate.StateClient(s.StateDir), env.Logger("registry"))
+	bp := newBuildPlane(env, e)
+	nm := newNodeMirror(env, bp, registry)
+	f := newFacts(env, shipper, bp)
 	si := newSignIns(env, registry)
-	l := newLeases(env, e, f, registry, si) // FirstRun comes from the sign-ins
+	// leases.DepsOf picks each port off the area that serves it: resolvers and networking from edge,
+	// KVM from facts, the registry pull, FirstRun from the sign-ins, the build plane and the mirror.
+	l := newLeases(env, e, f, registry, si, bp, nm)
 	areas := dispatch.Areas{
 		Leases:       l,
 		Housekeeping: newHousekeeping(env, l, l.Passes()),
-		BuildPlane:   newBuildPlane(env),
-		NodeMirror:   newNodeMirror(env),
+		BuildPlane:   bp,
+		NodeMirror:   nm,
 		Edge:         e,
 		SignIns:      si,
 		Facts:        f,
@@ -253,11 +284,15 @@ var _ housekeeping.WorkVolumes = (*leases.Domain)(nil)
 // What the leases pick out of the other areas through leases.DepsOf; a change
 // that breaks one fails the build instead of silently dropping the dependency.
 var (
-	_ leases.Resolvers   = (*edge.Area)(nil)
-	_ leases.Networking  = (*edge.Area)(nil)
-	_ leases.Registry    = (*selfupdate.RegistryLogin)(nil)
-	_ leases.FirstRun    = (*signin.Area)(nil)
-	_ leases.KVMDevices  = (*facts.Area)(nil)
-	_ facts.NodeRecorder = (*otlp.Area)(nil)
-	_ signin.Registry    = (*selfupdate.RegistryLogin)(nil)
+	_ leases.Resolvers    = (*edge.Area)(nil)
+	_ leases.Networking   = (*edge.Area)(nil)
+	_ leases.Registry     = (*selfupdate.RegistryLogin)(nil)
+	_ leases.FirstRun     = (*signin.Area)(nil)
+	_ leases.KVMDevices   = (*facts.Area)(nil)
+	_ facts.NodeRecorder  = (*otlp.Area)(nil)
+	_ leases.BuildPlane   = (*buildplane.Area)(nil)
+	_ leases.Mirror       = (*nodemirror.Area)(nil)
+	_ nodemirror.Registry = (*selfupdate.RegistryLogin)(nil)
+	_ nodemirror.Plane    = (*buildplane.Area)(nil)
+	_ signin.Registry     = (*selfupdate.RegistryLogin)(nil)
 )
