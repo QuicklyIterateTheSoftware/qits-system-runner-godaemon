@@ -412,8 +412,31 @@ func (d *Dispatcher) onExec(ctx context.Context, r protocol.Exec, s runner.Sessi
 	}
 }
 
-// Quiescent reports no work queued or running on any lane.
-func (d *Dispatcher) Quiescent() bool { return d.lanes.Busy() == 0 }
+// Quiescent reports no work queued or running on a lane that changes the
+// node (changesNode): the rollover waits for it before it starts the
+// successor. Java: SystemRunnerDomain.inFlight, which counts only estates
+// under way. The lanes that only read and tell, which come again on their
+// ticks, are not counted: on a slow docker the next look is queued before the
+// last one ends, and counting them kept a runner from ever handing over
+// (qits-4294 second review, N2).
+func (d *Dispatcher) Quiescent() bool { return d.lanes.Idle(changesNode) }
+
+// readsOnly is the lanes that change nothing on the node, or nothing a
+// successor would not do again at once: the inventory and usage reports, the
+// health checks, and warming the images (a pull the successor's estate pulls
+// on, docker's layers shared).
+var readsOnly = map[string]bool{laneReport: true, laneUsage: true, laneHealth: true, laneWarm: true}
+
+// changesNode reports whether a lane's work changes the node, so that a
+// hand-over waits for it (Quiescent): a lease's convergence and its execs, the
+// estate's node part, the work volumes, a purge, an operator's docker request,
+// the node mirror, the build plane, and a sign-in. A lane key that is not
+// named in readsOnly counts: a lane added later is waited for until it is
+// known to read only. Waiting on one that does not change anything costs a
+// later hand-over at worst, and only one that is busy all the time keeps it
+// off for good, which its test shows at once; not waiting on one that does
+// would start the successor while the old runner changes what it converges.
+func changesNode(key string) bool { return !readsOnly[key] }
 
 // NetworkLeaver is what an area that put the node on the private network
 // implements to take it off again when the target is deleted (qits-4390): the
