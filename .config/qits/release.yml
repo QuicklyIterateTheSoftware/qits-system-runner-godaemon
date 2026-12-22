@@ -17,11 +17,14 @@ artifacts:
         QITS_VERSION: "${VERSION}"
 
 # No consumer pacts yet. The Java runner pacted the toolkit's REST calls (register, token, log
-# export) and the egress credential doors as its own; the Go equivalents need pact-go, which needs
-# cgo, and this repository's build containers have none. They come back with the area that ports
-# the calls (signin for the egress doors, otlp for the log export).
+# export) and the egress credential doors as its own; publishing Go equivalents needs pact-go,
+# which needs cgo, and this repository's build containers have none. Until then Go tests pin the
+# same requests the Java pacts record: internal/signin (the four egress interactions, replayed from
+# a verbatim copy of the Java pact) and internal/otlp (the log export). Note that no provider
+# verifies the Java runner's pacts either today: qits-maintenance counts no runner version as
+# deployed (qits-4294, the desk's question of 2026-12-22).
 contracts:
   application: qits-system-runner
   provider: qits-system-runner-godaemon
-  former-providers:
-    - qits-system-runner-daemon
+  # No former-providers: no pact names the Java runner (qits-system-runner-daemon) as its provider,
+  # so there is nothing this repository would serve on its behalf.
