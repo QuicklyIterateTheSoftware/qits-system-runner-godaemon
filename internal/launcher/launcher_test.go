@@ -3,12 +3,14 @@ package launcher
 import (
 	"bytes"
 	"context"
+	"io"
 	"strings"
 	"testing"
 	"time"
 
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/heartbeat"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/settings"
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/wiring"
 )
 
 func run(args []string, env map[string]string) (int, string) {
@@ -50,9 +52,18 @@ func TestABadRunnerSettingIsExitTwo(t *testing.T) {
 }
 
 func TestTheDecommissionVariableIsHelperModeNotARunner(t *testing.T) {
-	code, out := run(nil, map[string]string{"QITS_SYSTEM_RUNNER_DECOMMISSION": "abc12345"})
-	if code != 1 || !strings.HasPrefix(out, "qits-system-runner decommission: failed: ") {
-		t.Fatal(code, out)
+	// A fake helper, so the test never reaches a docker on the machine it runs on.
+	real := wiring.Helper
+	t.Cleanup(func() { wiring.Helper = real })
+	var got string
+	wiring.Helper = func(_ context.Context, _ settings.Env, runnerID string, out io.Writer) int {
+		got = runnerID
+		_, _ = io.WriteString(out, "helper ran\n")
+		return 7
+	}
+	code, out := run(nil, map[string]string{"QITS_SYSTEM_RUNNER_DECOMMISSION": " abc12345 "})
+	if code != 7 || got != "abc12345" || out != "helper ran\n" {
+		t.Fatal(code, got, out)
 	}
 }
 

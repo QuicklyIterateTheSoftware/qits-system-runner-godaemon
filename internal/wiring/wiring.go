@@ -32,8 +32,8 @@ import (
 
 // --- one constructor per area: the seams -------------------------------------------------------
 
-func newLeases(env runner.Env, e edge.Edge, f facts.Facts) leases.Leases {
-	l, err := leases.New(env, leases.DepsOf(e, f))
+func newLeases(env runner.Env, areas ...any) leases.Leases {
+	l, err := leases.New(env, leases.DepsOf(areas...))
 	if err != nil {
 		env.Log.Error("system-runner cannot start its leases: " + err.Error())
 		return leases.NewStub(env)
@@ -63,12 +63,11 @@ func newOtlp(env runner.Env) otlp.Shipper { return otlp.NewStub(env) }
 
 func newSelfUpdate(env runner.Env, quiescent func() bool,
 	networking func(context.Context) runner.SuccessorNetworking) selfupdate.SelfUpdate {
-	_, _ = quiescent, networking
-	return selfupdate.NewStub(env)
+	return selfupdate.New(env, quiescent, networking)
 }
 
 // Helper is the decommission helper's mode.
-var Helper selfupdate.Helper = selfupdate.StubHelper
+var Helper selfupdate.Helper = selfupdate.RunHelper
 
 // --- assembly ----------------------------------------------------------------------------------
 
@@ -158,7 +157,9 @@ func Build(ctx context.Context, s settings.Settings, r settings.Runner, o Option
 	}
 	e := newEdge(env)
 	f := newFacts(env)
-	l := newLeases(env, e, f)
+	// The leases pull their images with the runner's own client pair, as the self-update does.
+	registry := selfupdate.NewRegistryLogin(dockerHandle, selfupdate.StateClient(s.StateDir), env.Logger("registry"))
+	l := newLeases(env, e, f, registry)
 	areas := dispatch.Areas{
 		Leases:       l,
 		Housekeeping: newHousekeeping(env, l, l.Passes()),
