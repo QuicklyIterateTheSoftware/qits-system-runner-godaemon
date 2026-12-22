@@ -1,6 +1,8 @@
 package selfupdate
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,8 +18,10 @@ import (
 // container it starts is compared element for element with RunSuccessor's for
 // the same container read back through docker inspect. The runner itself
 // renders no install script, so this is the only part of InstallScript it
-// needs. Skipped where the sibling repository is not checked out beside this
-// one (a lone clone of this repository).
+// needs. The template is a copy, testdata/runner-install.sh.tmpl, so the
+// release build (a lone clone of this repository) runs these tests too;
+// TestTheInstallTemplateCopyIsQitsSystemsOwn compares the copy with
+// qits-system-goservice's wherever that repository is checked out beside this one.
 
 const (
 	installID    = "3f2a9c1e-0000-4000-8000-000000000001"
@@ -72,17 +76,46 @@ esac
 exit 0
 `
 
+// templateCopy is this repository's copy of qits-system-goservice's
+// internal/runner/runner-install.sh.tmpl.
+const templateCopy = "testdata/runner-install.sh.tmpl"
+
+// templateOrigin is qits-system-goservice's template, where that repository is
+// checked out beside this one (a workspace; not the release build).
+var templateOrigin = filepath.Join("..", "..", "..", "qits-system-goservice", "internal", "runner", "runner-install.sh.tmpl")
+
 func template(t *testing.T) string {
 	t.Helper()
-	path := filepath.Join("..", "..", "..", "qits-system-goservice", "internal", "runner", "runner-install.sh.tmpl")
-	b, err := os.ReadFile(path)
+	b, err := os.ReadFile(templateCopy)
 	if err != nil {
-		t.Skipf("no install template beside this repository (%v)", err)
+		t.Fatal(err)
 	}
 	if _, err := exec.LookPath("sh"); err != nil {
-		t.Skip("no sh")
+		t.Fatal("the install script runs under sh, which is not here")
 	}
 	return string(b)
+}
+
+// TestTheInstallTemplateCopyIsQitsSystemsOwn keeps the copy honest: where
+// qits-system-goservice is checked out beside this repository, its template
+// must be byte for byte the copy. Refresh it with
+// cp ../qits-system-goservice/internal/runner/runner-install.sh.tmpl internal/selfupdate/testdata/
+func TestTheInstallTemplateCopyIsQitsSystemsOwn(t *testing.T) {
+	origin, err := os.ReadFile(templateOrigin)
+	if errors.Is(err, fs.ErrNotExist) {
+		t.Log("qits-system-goservice is not beside this repository; the copy is compared where it is")
+		return
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	copied, err := os.ReadFile(templateCopy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(origin) != string(copied) {
+		t.Fatalf("%s differs from qits-system-goservice's %s: refresh the copy", templateCopy, templateOrigin)
+	}
 }
 
 // render is install.go's rendering for the system identity, with the host's
