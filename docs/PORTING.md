@@ -368,6 +368,7 @@ NodeMirrorPlane, NodeImages, NodeGitObjectsView. `Converge(ctx, ack)` (nil or
 all-false mirror is off; resets by generation), `Checks()` ("nodeMirror"),
 `Teardown()` (containers first, then state and git routing volumes; the
 dispatcher puts volumes last), `Stop()`. Never log `NodeMirror.ClientSecret`.
+Diverges from the Java (qits-4677): where NodeGitObjectsView takes a docker that did not answer as no mount, the Go `GitWaits` makes the lease later and asks again (3 attempts within 30 s), and only a real no is final.
 
 ### facts — `internal/facts`
 

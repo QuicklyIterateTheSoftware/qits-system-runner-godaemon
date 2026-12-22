@@ -225,6 +225,9 @@ type Options struct {
 	Helpers *volumes.Helpers
 	// LookEvery is the look's interval; 0 is LookEvery, negative is none (tests).
 	LookEvery time.Duration
+	// AskAgain is when a lease docker did not answer for is looked at again
+	// (qits-4677); 0 is AskAgainAfter, negative is never (tests).
+	AskAgain time.Duration
 }
 
 // Area is the ported node mirror. Java: NodeMirrorPlane, NodeImages, NodeGitObjectsView.
@@ -241,6 +244,7 @@ type Area struct {
 	helpers   *volumes.Helpers
 	resetsAt  string
 	lookEvery time.Duration
+	askAgain  time.Duration
 
 	container, stateVolume, artifactsVolume, imagesVolume, nodeGitVolume string
 	writer, prober, imagesNetwork                                        string
@@ -268,6 +272,8 @@ type Area struct {
 	timedOutHelpers map[string]bool
 	waited          bool
 	engine          *int
+	// asked is what docker answered a lease not made yet, by lease id (qits-4677).
+	asked map[string]*asking
 
 	// converge-only state
 	refused       *protocol.NodeMirror
@@ -292,7 +298,8 @@ func New(env runner.Env, o Options) (*Area, error) {
 	a := &Area{env: env, log: log, docker: env.Docker, targetID: id, network: network, plane: o.Plane,
 		registry: o.Registry, helper: o.HelperImage, probe: o.Probe, helpers: o.Helpers,
 		resetsAt: filepath.Join(env.Settings.StateDir, ResetsFile), lookEvery: o.LookEvery,
-		leaseArtifacts: map[string]string{}, writeAgain: map[string]int{}, timedOutHelpers: map[string]bool{},
+		askAgain: o.AskAgain, asked: map[string]*asking{}, leaseArtifacts: map[string]string{},
+		writeAgain: map[string]int{}, timedOutHelpers: map[string]bool{},
 		gitReach: reach{what: "git"}, artifactsReach: reach{what: "artifacts"}, stop: make(chan struct{})}
 	if a.helper == nil {
 		own := &ownImage{docker: env.Docker}
@@ -306,6 +313,9 @@ func New(env runner.Env, o Options) (*Area, error) {
 	}
 	if a.lookEvery == 0 {
 		a.lookEvery = LookEvery
+	}
+	if a.askAgain == 0 {
+		a.askAgain = AskAgainAfter
 	}
 	names := []*string{&a.container, &a.stateVolume, &a.artifactsVolume, &a.imagesVolume, &a.nodeGitVolume,
 		&a.writer, &a.prober}

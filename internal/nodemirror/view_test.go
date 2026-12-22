@@ -3,12 +3,15 @@ package nodemirror_test
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"qits.wohlben.eu/qits-integrations-golib/docker"
 	"qits.wohlben.eu/qits-system-golib/protocol"
 
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/fakedocker"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/slots"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/nodemirror"
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/runner"
 )
 
 // Ported from NodeGitObjectsViewTest (qits-3545, qits-4030). The Java view
@@ -225,4 +228,173 @@ func TestTheMajorVersionIsReadOffDockersOwnSpelling(t *testing.T) {
 	eq(t, nil, major("v26.1"))
 	eq(t, nil, major("26a"))
 	eq(t, nil, major("123456.1"))
+}
+
+// --- qits-4677: docker not answering is not a no -------------------------------------------------
+
+// heldHang is the fake's hang key of the mirror's test -d.
+var heldHang = "exec+" + fakedocker.Safe(held)
+
+// asking is newView over a docker bounded by within, routed, asking again after 1 ms.
+func asking(t *testing.T, within time.Duration) *fixture {
+	f := newFixtureWithin(t, within)
+	f.askAgain = time.Millisecond
+	f.a = f.area()
+	f.fake.Answer("version", 0, "26.1.5+dfsg1\n", "")
+	f.fake.AnswerFor("exec", held, 0, "", "")
+	f.fake.AnswerFor("volume-inspect", stateVol, 0, stateVol+"\n", "")
+	f.viewConfig(ptr(on()))
+	f.routed()
+	f.fake.Reset()
+	f.logs.reset()
+	return f
+}
+
+func (f *fixture) said(level string) []string {
+	var out []string
+	for _, l := range f.logs.all() {
+		if strings.HasPrefix(l, level+" ") && strings.Contains(l, "no node git") {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+func TestATestThatTimedOutIsAskedAgainBeforeTheLeaseIsMade(t *testing.T) {
+	f := asking(t, 50*time.Millisecond)
+	f.fake.Hang(heldHang, time.Second)
+
+	waits := f.a.GitWaits(slots.Release, request(repo))
+	eq(t, "docker did not answer whether the node mirror holds p-1/qits-ci-service; it is asked again", waits)
+	waitFor(t, "the lease kicked again", func() bool { return len(f.kicks()) > 0 })
+	eq(t, []runner.LeaseID{"l1"}, f.kicks())
+
+	f.fake.Hang(heldHang, 0)
+	eq(t, "", f.a.GitWaits(slots.Release, request(repo)))
+	env, views := f.a.GitObjects(slots.Release, request(repo))
+	eq(t, 1, len(views))
+	eq(t, map[string]string{"QITS_NODE_GIT_OBJECTS": objects}, env)
+	eq(t, 2, len(f.fake.CallsOf("exec")), "GitObjects takes the answer GitWaits got")
+	eq(t, 0, len(f.said("WARN"))+len(f.said("INFO")), f.logs.all())
+}
+
+func TestACleanExit1OfTestIsANoAndIsNotAskedAgain(t *testing.T) {
+	f := asking(t, deadline)
+	f.fake.AnswerFor("exec", held, 1, "", "")
+
+	eq(t, "", f.a.GitWaits(slots.Release, request(repo)))
+	env, views := f.a.GitObjects(slots.Release, request(repo))
+	none(t, env, views)
+	eq(t, 1, len(f.fake.CallsOf("exec")), f.fake.Calls())
+	eq(t, 0, len(f.kicks()))
+	eq(t, []string{"INFO system-runner gives lease l1 no node git objects: the mirror does not hold p-1/qits-ci-service"},
+		f.said("INFO"))
+	eq(t, 0, len(f.said("WARN")))
+}
+
+func TestThreeUnansweredAttemptsGiveNoMountAndAWarn(t *testing.T) {
+	f := asking(t, 50*time.Millisecond)
+	// exit 1 with docker's words, another exit, a timeout: none is test -d's no
+	f.fake.AnswerFor("exec", held, 1, "", "Error response from daemon: container is restarting")
+	truth(t, f.a.GitWaits(slots.Release, request(repo)) != "", "exit 1 with stderr")
+	f.fake.AnswerFor("exec", held, 126, "", "")
+	truth(t, f.a.GitWaits(slots.Release, request(repo)) != "", "exit 126")
+	f.fake.Hang(heldHang, time.Second)
+	eq(t, "", f.a.GitWaits(slots.Release, request(repo)), "the third attempt is the last")
+	f.fake.Hang(heldHang, 0)
+
+	env, views := f.a.GitObjects(slots.Release, request(repo))
+	none(t, env, views)
+	eq(t, 3, len(f.fake.CallsOf("exec")), f.fake.Calls())
+	eq(t, []string{"WARN system-runner gives lease l1 no node git objects: docker did not answer whether the node" +
+		" mirror holds p-1/qits-ci-service in 3 attempts"}, f.said("WARN"))
+	eq(t, 0, len(f.said("INFO")))
+
+	// the next create asks afresh: nothing of this one is remembered
+	f.fake.AnswerFor("exec", held, 0, "", "")
+	eq(t, "", f.a.GitWaits(slots.Release, request(repo)))
+	_, views = f.a.GitObjects(slots.Release, request(repo))
+	eq(t, 1, len(views))
+}
+
+func TestAYesIsNotRememberedAcrossLeases(t *testing.T) {
+	f := asking(t, deadline)
+	eq(t, "", f.a.GitWaits(slots.Release, request(repo)))
+	_, views := f.a.GitObjects(slots.Release, request(repo))
+	eq(t, 1, len(views))
+
+	f.fake.AnswerFor("exec", held, 1, "", "") // a reset removed it
+	eq(t, "", f.a.GitWaits(slots.Release, request(repo)))
+	env, views := f.a.GitObjects(slots.Release, request(repo))
+	none(t, env, views)
+}
+
+func TestAnUnansweredVersionProbeIsAskedAgainWithinTheSameLease(t *testing.T) {
+	f := asking(t, deadline)
+	f.fake.Answer("version", 1, "", "Cannot connect to the Docker daemon")
+
+	eq(t, "docker did not answer which version it is; it is asked again", f.a.GitWaits(slots.Release, request(repo)))
+	f.fake.Answer("version", 0, "what\n", "")
+	truth(t, f.a.GitWaits(slots.Release, request(repo)) != "", "a version that is none is no answer")
+	f.fake.Answer("version", 0, "27.0.1\n", "")
+	eq(t, "", f.a.GitWaits(slots.Release, request(repo)))
+
+	_, views := f.a.GitObjects(slots.Release, request(repo))
+	eq(t, 1, len(views))
+	eq(t, 3, len(f.fake.CallsOf("version")), f.fake.Calls())
+	eq(t, 1, len(f.fake.CallsOf("exec")), "the mirror is asked once docker said its version")
+	eq(t, 27, *f.a.Engine(t.Context()), "a known version is kept")
+}
+
+func TestAnInspectThatCannotSayWhetherTheStateVolumeIsThereIsAskedAgain(t *testing.T) {
+	f := asking(t, deadline)
+	f.fake.AnswerFor("volume-inspect", stateVol, 1, "", "Cannot connect to the Docker daemon")
+
+	waits := f.a.GitWaits(slots.Preparer, preparer())
+	eq(t, "docker did not answer whether "+stateVol+" is there; it is asked again", waits)
+	waitFor(t, "the preparer kicked again", func() bool { return len(f.kicks()) > 0 })
+	eq(t, []runner.LeaseID{"l2"}, f.kicks())
+
+	f.fake.AnswerFor("volume-inspect", stateVol, 0, stateVol+"\n", "")
+	eq(t, "", f.a.GitWaits(slots.Preparer, preparer()))
+	env, views := f.a.GitObjects(slots.Preparer, preparer())
+	eq(t, []docker.VolumeView{docker.VolumeViewReadOnly(stateVol, "", "/qits-node-git")}, views)
+	eq(t, map[string]string{"QITS_NODE_GIT_MIRROR": "/qits-node-git"}, env)
+
+	// docker's own no is not asked again
+	f.fake.AnswerFor("volume-inspect", stateVol, 1, "", "Error: No such volume: "+stateVol)
+	eq(t, "", f.a.GitWaits(slots.Preparer, preparer()))
+	env, views = f.a.GitObjects(slots.Preparer, preparer())
+	none(t, env, views)
+	eq(t, 3, len(f.fake.CallsOf("volume")), f.fake.Calls())
+	eq(t, []string{"INFO system-runner gives the preparer l2 no node git mirror: " + stateVol + " is not there yet"},
+		f.said("INFO"))
+}
+
+func TestOneLeasesAttemptsStayWithinSeconds(t *testing.T) {
+	truth(t, nodemirror.AskAttempts*nodemirror.AskDeadline+(nodemirror.AskAttempts-1)*nodemirror.AskAgainAfter <=
+		nodemirror.AskWithin, "three calls that time out, and the kicks between them, fit the bound")
+	truth(t, nodemirror.AskWithin <= 30*time.Second)
+
+	f := asking(t, deadline)
+	start := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	f.clock = start
+	f.fake.AnswerFor("exec", held, 125, "", "Error response from daemon: No such container")
+	truth(t, f.a.GitWaits(slots.Release, request(repo)) != "", "the first attempt")
+	f.clock = start.Add(25 * time.Second) // a look that came late: one more would end past AskWithin
+	eq(t, "", f.a.GitWaits(slots.Release, request(repo)), "past the bound")
+	env, views := f.a.GitObjects(slots.Release, request(repo))
+	none(t, env, views)
+	eq(t, []string{"WARN system-runner gives lease l1 no node git objects: docker did not answer whether the node" +
+		" mirror holds p-1/qits-ci-service in 2 attempts"}, f.said("WARN"))
+}
+
+func TestTestDsNoIsAnExit1InTimeWithNothingOnStderr(t *testing.T) {
+	truth(t, nodemirror.Absent(runner.DockerResult{ExitCode: 1}))
+	truth(t, nodemirror.Absent(runner.DockerResult{ExitCode: 1, Stderr: " \n"}))
+	truth(t, !nodemirror.Absent(runner.DockerResult{ExitCode: 1, Stderr: "Error response from daemon"}))
+	truth(t, !nodemirror.Absent(runner.DockerResult{ExitCode: -1, TimedOut: true}))
+	truth(t, !nodemirror.Absent(runner.DockerResult{ExitCode: 1, TimedOut: true}))
+	truth(t, !nodemirror.Absent(runner.DockerResult{ExitCode: 126}))
+	truth(t, !nodemirror.Absent(runner.DockerResult{}))
 }
