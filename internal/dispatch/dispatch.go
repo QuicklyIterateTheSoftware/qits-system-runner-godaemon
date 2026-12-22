@@ -117,8 +117,11 @@ type Dispatcher struct {
 	known             map[runner.LeaseID]bool
 	// settled is, per lease, the value of convergences when its last
 	// convergence ended: a look that began before it does not release its slot.
-	settled       map[runner.LeaseID]uint64
-	convergences  uint64
+	settled      map[runner.LeaseID]uint64
+	convergences uint64
+	// purgeReady is every estate whose leases converged and whose purges have
+	// not been made yet; the purge lane takes them all (see purgesDue).
+	purgeReady    []readyEstate
 	lastInventory []byte
 	engineID      *string
 	engineHost    *string
@@ -556,16 +559,88 @@ func (d *Dispatcher) convergeEstate(ctx context.Context, seq uint64, gone []runn
 		case <-ctx.Done():
 			return
 		}
-		if _, still := d.newest(seq); !still {
-			return
+		if len(e.Purges) > 0 {
+			d.mu.Lock()
+			d.purgeReady = append(d.purgeReady, readyEstate{seq: seq, estate: e})
+			d.mu.Unlock()
 		}
-		d.lanes.Coalesce(lanePurge, "purge", func(ctx context.Context) {
-			if err := d.a.Housekeeping.Purge(ctx, e); err != nil {
+		d.lanes.Coalesce(lanePurge, "purge", d.purge)
+	}()
+}
+
+// readyEstate is an estate whose leases' lanes all drained.
+type readyEstate struct {
+	seq    uint64
+	estate protocol.Estate
+}
+
+// purge runs on the purge lane: every ready estate's purges the newest estate
+// still asks for. Java purges on every estate, in order; here an estate's
+// purge waits for its leases, and a newer estate often arrives meanwhile on a
+// busy node, so a purge is never dropped for being older (see purgesDue).
+func (d *Dispatcher) purge(ctx context.Context) {
+	d.mu.Lock()
+	ready := d.purgeReady
+	d.purgeReady = nil
+	var newest protocol.Estate
+	have := d.estate != nil
+	if have {
+		newest = *d.estate
+	}
+	seq := d.estateSeq
+	d.mu.Unlock()
+	if have {
+		for _, job := range purgesDue(ready, newest, seq) {
+			if err := d.a.Housekeeping.Purge(ctx, job); err != nil {
 				d.log.Warn("system-runner could not purge: " + err.Error())
 			}
-			d.Report(true)
-		})
-	}()
+		}
+	}
+	d.Report(true)
+}
+
+// purgesDue is the purges to make, as estates for Housekeeping.Purge, from the
+// estates whose leases converged (ready, oldest first) and the newest estate
+// (newestSeq). A volume is purged only when the newest estate still lists it
+// in its purges, and it is never removed while a RUNNING lease of the newest
+// estate mounts it: each job carries the newest estate's leases. A volume is
+// decided by the newest ready estate that asks for it, whose converged leases
+// are the latest view of what runs, so each job also carries that estate's
+// leases: one a RUNNING lease of it mounts is kept, and comes back when a
+// later estate that ended that lease has converged. A volume every later
+// estate still asks for is therefore purged at the first ready estate where no
+// lease mounts it, and the newest estate's own purge, once it is ready, is its
+// purges whole, as Java's.
+func purgesDue(ready []readyEstate, newest protocol.Estate, newestSeq uint64) []protocol.Estate {
+	asked := map[string]bool{}
+	for _, v := range newest.Purges {
+		asked[v] = true
+	}
+	claimed := map[string]bool{}
+	var jobs []protocol.Estate
+	for i := len(ready) - 1; i >= 0; i-- {
+		r := ready[i]
+		if r.seq > newestSeq {
+			continue
+		}
+		var volumes []string
+		for _, v := range r.estate.Purges {
+			if asked[v] && !claimed[v] {
+				claimed[v] = true
+				volumes = append(volumes, v)
+			}
+		}
+		if len(volumes) == 0 {
+			continue
+		}
+		job := newest
+		job.Purges = volumes
+		if r.seq != newestSeq {
+			job.Leases = append(slices.Clone(newest.Leases), r.estate.Leases...)
+		}
+		jobs = append(jobs, job)
+	}
+	return jobs
 }
 
 // Kick converges ids again from the newest estate, each on its own lane; no

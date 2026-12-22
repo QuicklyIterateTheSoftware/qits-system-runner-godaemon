@@ -170,6 +170,10 @@ func newDispatcher(t *testing.T, l leases.Leases) (*Dispatcher, *fakeSession) {
 }
 
 func newDispatcherWith(t *testing.T, mk func(runner.Env) leases.Leases) (*Dispatcher, *fakeSession) {
+	return newDispatcherAreas(t, mk, nil)
+}
+
+func newDispatcherAreas(t *testing.T, mk func(runner.Env) leases.Leases, tweak func(*Areas)) (*Dispatcher, *fakeSession) {
 	t.Helper()
 	s := newFakeSession()
 	env := runner.Env{Settings: settings.Settings{RunnerID: "abc12345", Slots: 4, DockerTimeout: time.Second},
@@ -177,6 +181,9 @@ func newDispatcherWith(t *testing.T, mk func(runner.Env) leases.Leases) (*Dispat
 	a := Areas{
 		Leases: mk(env), Housekeeping: housekeeping.NewStub(env, nil), BuildPlane: buildplane.NewStub(env),
 		NodeMirror: nodemirror.NewStub(env), Edge: edge.NewStub(env), SignIns: signin.NewStub(env), Facts: facts.NewStub(env),
+	}
+	if tweak != nil {
+		tweak(&a)
 	}
 	d := New(context.Background(), env, a, Timing{})
 	if err := d.RegisterHealthChecks(); err != nil {
