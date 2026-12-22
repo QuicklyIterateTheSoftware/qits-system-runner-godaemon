@@ -18,7 +18,7 @@ specification; read the sections on your classes fully.
 
 **Port from Java main, not from the checkout under `components/`.** The
 foundation was ported from qits-system-runner-daemon `fb7405e`; the fixes Java
-main took since (qits-4383, qits-4386, qits-4390, qits-4724, qits-4727) are
+main took since (qits-4383, qits-4386, qits-4390, qits-4724, qits-4727, qits-4734) are
 listed per area in "Changes since fb7405e" at the end of this file. Every area
 must carry them.
 
@@ -428,6 +428,7 @@ to port, with the Java tests named.
 | `7e3f0ba` | qits-4724 | a runner that does not know its own image yet makes no plain volume |
 | `9ae2c66` | qits-4727 | a command that ends during the look at its state is told by its exit code |
 | `08547f6` | qits-4727 | an exit file without a number is no success, and a pid file is there in full or not at all |
+| `6b89bb8` | qits-4734 | the old preparer runs on until the new image is here and no command runs in it |
 
 ### Done in the foundation
 
@@ -495,6 +496,22 @@ within the 30 min. A container started late gets the memory granted
 meanwhile. An ended lease's container is stopped and removed even when docker
 does not answer an inspect of it; never ENDED before docker said it is gone.
 Wrap driver start/rm with `runner.Worded`.
+
+**The release preparer is replaced later** (`6b89bb8`, qits-4734; ported in
+`launcher.go` `keepsPreparer`, `execs.WhenIdle`, `domain.go` `exited`): a
+running preparer whose spec changed keeps its old container, which takes
+commands and memory changes, until the new image is on the node and no
+command runs or starts in it (`WhenIdle` holds the lease's exec limit around
+the stop and removal alone). A failed pull leaves it running (WARN
+`keeps lease <id>'s old container: could not pull ...`); one that cannot be
+looked into for `UnreadMax` (5 min) in a row is replaced all the same. An
+`exec-exited` of a kept lease kicks its lane. The wait is the lease's own:
+the pull runs off the convergence, so no other lease's lane and no node-wide
+lock waits for it. Unlike the Java, a failed pull of a kept preparer does not
+also log `could not converge lease`, since the lease does not fail. Tests:
+`preparer_test.go` (the three new `EstateReconcileTest` cases, plus the
+unread clock resetting), `execs_test.go`
+`TestAnIdleActRunsOnlyWhileNoCommandRunsOrStartsInTheContainer`.
 
 **LeaseExecs** (`c0f4c07`, `9ae2c66`, `08547f6`): `watches(pid)` -> implement
 `Watches(pid int) bool` on the `Leases` value (`wiring.ExecWatchers`), true
