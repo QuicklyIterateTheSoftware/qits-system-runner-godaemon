@@ -1,0 +1,79 @@
+{
+  "consumer": {
+    "name": "qits-system-runner-godaemon"
+  },
+  "interactions": [
+    {
+      "comments": {
+        "references": {
+          "qits-call": {
+            "app": "qits-observability-goservice",
+            "operationId": "exportLogs"
+          },
+          "qits-trigger": {
+            "app": "qits-system-runner-godaemon",
+            "kind": "schedule",
+            "schedule": "the log export interval"
+          }
+        }
+      },
+      "description": "the log export interval: exportLogs",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "an empty telemetry buffer",
+          "params": {
+            "authorization": "Bearer qits_tok_contract-telemetry",
+            "source": "_service/qits-example",
+            "traceId": "6a1f0c2b9d8e47f3a5b4c3d2e1f00a01"
+          }
+        }
+      ],
+      "request": {
+        "generators": {
+          "header": {
+            "Authorization": {
+              "expression": "${authorization}",
+              "type": "ProviderState"
+            }
+          }
+        },
+        "headers": {
+          "Authorization": [
+            "Bearer qits_tok_contract-telemetry"
+          ],
+          "Content-Type": [
+            "application/x-protobuf"
+          ]
+        },
+        "matchingRules": {
+          "header": {
+            "Authorization": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            }
+          }
+        },
+        "method": "POST",
+        "path": "/observability/api/otel/v1/logs"
+      },
+      "response": {
+        "status": 200
+      },
+      "transport": "http",
+      "type": "Synchronous/HTTP"
+    }
+  ],
+  "metadata": {
+    "pactSpecification": {
+      "version": "4.0"
+    }
+  },
+  "provider": {
+    "name": "qits-observability-goservice"
+  }
+}
