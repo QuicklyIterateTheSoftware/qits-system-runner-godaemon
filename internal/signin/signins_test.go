@@ -266,6 +266,9 @@ func (r registryFunc) PullImage(ctx context.Context, image string) string { retu
 func (f *areaFixture) signIn(id, harness string) {
 	f.a.SignIn(context.Background(), protocol.SignIn{SignInID: id, Harness: harness})
 }
+func (f *areaFixture) renew(id, harness string) {
+	f.a.SignIn(context.Background(), protocol.SignIn{SignInID: id, Harness: harness, Renew: true})
+}
 func (f *areaFixture) code(id, code string) {
 	f.a.Code(context.Background(), protocol.SignInCode{SignInID: id, Code: code})
 }
@@ -591,6 +594,163 @@ func TestKimiStillSignsInOnTheCredentialVolumeWithTheHandOverOn(t *testing.T) {
 	if f.last().State != protocol.SignInSucceeded || len(f.runs()) != 0 {
 		t.Fatal("no read, no write for kimi", f.lastArgs())
 	}
+}
+
+// --- renewals (qits-4997) -----------------------------------------------------------------------
+
+// heldLogin is a node where claude reads logged in and qits-egress holds the
+// login: a sign-in without renew ends at once here. A file read is a real
+// login, as auth login leaves one on the throwaway home.
+func heldLogin(t *testing.T) *areaFixture {
+	t.Helper()
+	f := newArea(t, areaConfig{sync: true, handover: true})
+	f.answerFor("run", "read", 0, readOutput(realLogin), "")
+	f.answerFor("run", "status", 0, "{\"loggedIn\": true}\n", "")
+	return f
+}
+
+// untouched: qits-egress got no PUT, no container mounted the credential
+// volume, and the throwaway volume is gone.
+func (f *areaFixture) untouched(t *testing.T) {
+	t.Helper()
+	if len(f.door.modes()) != 0 {
+		t.Fatal("a PUT was sent:", f.door.modes())
+	}
+	for _, c := range f.runs() {
+		if contains(c, dotClaude+":/claude-home") {
+			t.Fatal("the credential volume was mounted:", c)
+		}
+	}
+	for _, p := range f.processes.started {
+		if contains(p.argv, dotClaude+":/claude-home") {
+			t.Fatal("the login mounted the credential volume:", p.argv)
+		}
+	}
+	if _, left := f.fake.Volumes()[claudeHome]; left {
+		t.Fatal("the throwaway volume is left")
+	}
+	if f.probed() != 0 || f.a.RunningFor("claude") != "" {
+		t.Fatal("probed", f.probed(), "running", f.a.RunningFor("claude"))
+	}
+}
+
+func TestARenewalSignsInAlthoughQitsEgressHoldsALoginAndReplacesIt(t *testing.T) {
+	f := heldLogin(t)
+	f.renew(s1, "claude")
+	eqStrings(t, "sent", []string{progress(s1, "claude", protocol.SignInStarting, "", "", "")}, f.sent())
+	if len(f.runs()) != 0 || f.door.gets != 0 {
+		t.Fatal("nobody is asked whether claude is logged in:", f.lastArgs(), f.door.gets)
+	}
+	login := f.processes.last()
+	if !contains(login.argv, claudeHome+":/claude-home") || contains(login.argv, dotClaude+":/claude-home") {
+		t.Fatal("the login runs on the throwaway home:", login.argv)
+	}
+	login.print("If the browser didn't open, visit: " + signInURL + "\nPaste code here > ")
+	f.code(s1, theCode)
+	if len(f.door.modes()) != 0 {
+		t.Fatal("nothing is sent before the login succeeded")
+	}
+	login.exit(0)
+	if got := show(f.last()); got != progress(s1, "claude", protocol.SignInSucceeded, signInURL, "", "") {
+		t.Fatal(got)
+	}
+	eqStrings(t, "modes", []string{"replace"}, f.door.modes())
+	if _, left := f.fake.Volumes()[claudeHome]; left {
+		t.Fatal("the throwaway volume is gone")
+	}
+	if f.probed() != 1 {
+		t.Fatal(f.probed())
+	}
+	f.logs.none(t, realAccess, realRefresh, theCode, "the-runners-own-bearer")
+}
+
+func TestARenewalThatDoesNotSucceedLeavesTheLoginAsItWas(t *testing.T) {
+	for name, c := range map[string]struct {
+		end  func(f *areaFixture, login *fakeRunning)
+		want protocol.SignInState
+	}{
+		"fails":     {func(_ *areaFixture, l *fakeRunning) { l.exit(1) }, protocol.SignInFailed},
+		"cancelled": {func(f *areaFixture, _ *fakeRunning) { f.cancel(s1) }, protocol.SignInCancelled},
+		"expires": {func(f *areaFixture, _ *fakeRunning) { f.timers.pending(10 * time.Minute)[0].f() },
+			protocol.SignInExpired},
+		"cancelled, then the cli exits 0": {func(f *areaFixture, l *fakeRunning) { f.cancel(s1); l.exit(0) },
+			protocol.SignInCancelled},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := heldLogin(t)
+			f.renew(s1, "claude")
+			if _, made := f.fake.Volumes()[claudeHome]; !made {
+				t.Fatal("the throwaway volume is made")
+			}
+			login := f.processes.last()
+			login.print("visit: " + signInURL + "\n")
+			c.end(f, login)
+			if f.last().State != c.want {
+				t.Fatal(show(f.last()))
+			}
+			f.untouched(t)
+		})
+	}
+}
+
+// The CLI exited 0 and its login is being read off the throwaway home when the
+// cancel comes: the login read is not sent.
+func TestARenewalCancelledWhileItsLoginIsReadSendsNothing(t *testing.T) {
+	f := newArea(t, areaConfig{handover: true})
+	f.answerFor("run", "read", 0, readOutput(realLogin), "")
+	f.renew(s1, "claude")
+	waitFor(t, "the login", func() bool { return f.processes.count() == 1 })
+	// The hand-over's own turn is taken, so the login's read waits for it.
+	turn := &f.a.probe.HandOver().mu
+	turn.Lock()
+	f.processes.last().exit(0)
+	time.Sleep(50 * time.Millisecond)
+	f.cancel(s1)
+	turn.Unlock()
+	f.a.wg.Wait()
+	if !contains(f.lastArgs(), "read") {
+		t.Fatal("the login was not read, so the late cancel was not exercised:", f.lastArgs())
+	}
+	if f.last().State != protocol.SignInCancelled {
+		t.Fatal(show(f.last()))
+	}
+	f.untouched(t)
+}
+
+func waitFor(t *testing.T, what string, is func() bool) {
+	t.Helper()
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
+		if is() {
+			return
+		}
+	}
+	t.Fatal("never:", what)
+}
+
+// With the hand-over off there is no throwaway home: the renewal logs in on
+// the credential volume itself, and the runner restores nothing after a failure.
+func TestARenewalWithoutTheHandOverLogsInOnTheCredentialVolume(t *testing.T) {
+	f := newArea(t, areaConfig{sync: true})
+	f.answerFor("run", "status", 0, "{\"loggedIn\": true}\n", "")
+	f.renew(s1, "claude")
+	if f.processes.count() != 1 || !contains(f.processes.last().argv, dotClaude+":/claude-home") {
+		t.Fatal("the login runs, on the credential volume")
+	}
+	f.processes.last().exit(1)
+	if f.last().State != protocol.SignInFailed || len(f.runs()) != 0 || len(f.door.modes()) != 0 {
+		t.Fatal(show(f.last()), f.lastArgs(), f.door.modes())
+	}
+}
+
+func TestARenewalChangesNothingForKimi(t *testing.T) {
+	plain, renewed := newArea(t, areaConfig{sync: true, handover: true}), newArea(t, areaConfig{sync: true, handover: true})
+	plain.signIn(s1, "kimi")
+	renewed.renew(s1, "kimi")
+	eqStrings(t, "argv", plain.processes.last().argv, renewed.processes.last().argv)
+	plain.processes.last().exit(0)
+	renewed.processes.last().exit(0)
+	eqStrings(t, "sent", plain.sent(), renewed.sent())
+	eqStrings(t, "docker", plain.fake.Joined(), renewed.fake.Joined())
 }
 
 // --- refusals ----------------------------------------------------------------------------------

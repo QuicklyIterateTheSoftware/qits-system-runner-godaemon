@@ -465,13 +465,17 @@ func (h *HandOver) anchored(ctx context.Context, id string) bool {
 // Replace takes a fresh sign-in's login off home (the throwaway volume its auth
 // login wrote into), stores it with PUT …?mode=replace, and only then writes
 // the placeholder to the credential volume. "" on success, else why the
-// sign-in failed.
-func (h *HandOver) Replace(ctx context.Context, image, home string) string {
+// sign-in failed. ended is asked right before the PUT: a sign-in cancelled or
+// expired while its login was read stores nothing.
+func (h *HandOver) Replace(ctx context.Context, image, home string, ended func() bool) string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	login := h.read(ctx, image, home)
 	if login.Kind != KindReal {
 		return "the claude login left no credential to hand to qits-egress (" + strings.ToLower(string(login.Kind)) + ")"
+	}
+	if ended() {
+		return "the sign-in ended before its login was handed to qits-egress"
 	}
 	answer, err := h.door.Put(ctx, ModeReplace, Body(login))
 	if err != nil {
