@@ -559,6 +559,14 @@ func (d *Domain) Exec(ctx context.Context, request protocol.Exec) protocol.ExecR
 		// a cancelled command may let a held memory shrink go on; the dispatcher converges the lease
 		d.launcher.RetryShrink(request.LeaseID)
 	}
+	if request.Op == protocol.ExecLogPage && result.Status == protocol.StatusOK && !result.More && d.launcher.Kept(request.LeaseID) {
+		// a container that waited for its logs to be read may go (qits-5044)
+		time.AfterFunc(execs.LogSettle, func() {
+			if !d.closed.Load() && d.env.Kick != nil {
+				d.env.Kick(runner.LeaseID(request.LeaseID))
+			}
+		})
+	}
 	return result
 }
 
@@ -603,7 +611,8 @@ func (d *Domain) quickRetry(leaseID string) {
 	})
 }
 
-// tick tries every held shrink again every ShrinkRetryEvery, as the Java look does.
+// tick tries every held shrink, and every container to be replaced, again
+// every ShrinkRetryEvery, as the Java look does.
 func (d *Domain) tick() {
 	defer d.wg.Done()
 	t := time.NewTicker(ShrinkRetryEvery)
@@ -618,13 +627,16 @@ func (d *Domain) tick() {
 	}
 }
 
-// RetryShrinks asks every lease whose smaller memory waits to try it again.
+// RetryShrinks asks every lease whose smaller memory or new container waits to try it again.
 func (d *Domain) RetryShrinks() {
 	var ids []runner.LeaseID
 	for _, id := range d.launcher.HeldShrinks() {
 		if d.launcher.RetryShrink(id) {
 			ids = append(ids, runner.LeaseID(id))
 		}
+	}
+	for _, id := range d.launcher.KeptBusy() {
+		ids = append(ids, runner.LeaseID(id))
 	}
 	if len(ids) > 0 && d.env.Kick != nil {
 		d.env.Kick(ids...)
