@@ -1,6 +1,7 @@
 package signin
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 
 	"qits.wohlben.eu/qits-integrations-golib/docker"
 	"qits.wohlben.eu/qits-system-golib/protocol"
+	"qits.wohlben.eu/qits-system-golib/protocol/goldenframes"
 
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/fakedocker"
@@ -687,6 +689,29 @@ func TestASignInNobodyFinishesExpiresAndIsKilled(t *testing.T) {
 	f.code(s1, "too-late")
 	if login.written() != "" {
 		t.Fatal(login.written())
+	}
+}
+
+// The runner's EXPIRED frame, with the login never having printed anything
+// (url and userCode nil), is byte for byte the golden the golib publishes.
+func TestASignInThatExpiresSendsTheGoldenExpiredFrame(t *testing.T) {
+	f := newArea(t, areaConfig{sync: true})
+	f.signIn(s1, "claude")
+	expiries := f.timers.pending(10 * time.Minute)
+	if len(expiries) != 1 {
+		t.Fatal("the sign-in's deadline is scheduled, at 10 min:", len(expiries))
+	}
+	expiries[0].f()
+	golden, err := goldenframes.Frame("sign-in-progress-expired")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := protocol.Encode(f.last())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := bytes.TrimSuffix(golden, []byte("\n")); !bytes.Equal(got, want) {
+		t.Fatalf("got  %s\nwant %s", got, want)
 	}
 }
 
