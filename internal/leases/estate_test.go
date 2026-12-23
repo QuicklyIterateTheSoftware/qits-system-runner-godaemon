@@ -2,6 +2,7 @@ package leases
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -233,7 +234,7 @@ func TestARequestHeldBeforeTheNodesFirstPreparerIsReachedByIt(t *testing.T) {
 		t.Fatal("made for the volume to be bound into")
 	}
 	for _, c := range fx.fake.CallsOf("volume") {
-		if c[1] == "create" && c[len(c)-1] == work(rr) {
+		if c[1] == "create" && c[len(c)-1] == work(rr) && !slices.Contains(c, "o=bind") {
 			t.Fatal("never made plain")
 		}
 	}

@@ -540,13 +540,26 @@ skips `RELEASE_WORK_KEY_PREFIX` keys with a WARN `system-runner makes the work
 volume <v> later: <why>`; Converge waits silently). `bindsHeld()` (qits-4724):
 every request volume the estate holds is made bound, also before the node's
 first preparer; while the runner does not know its own image, none is made
-(`docker did not say yet which image system-runner runs from`). Its helpers
-run the mirror helper image (selfImage unless a suite names one). Purge
-(`purgeOver`): a purge helper is named `<node name of purpose-remove>-<workKey>`
-and found by its mount and args; a running one is waited for (`the helper <id>
-still purges the release work directory <key>`, unsettled words), a stopped
-one removed, a half-removed directory removed again before `ensure` makes it.
-Tests: the new `ReleaseWorkTest` cases.
+(`docker did not say yet which image system-runner runs from`). Go differs
+from Java here since qits-5028: no helper container makes or removes a
+directory. Every `mkdir` and `rm -rf` of a request's directory is a `docker
+exec` in one standing keeper per target (`qits-system-runner-release-work-keeper-<id8>`,
+the runner's own image, the release work volume at `/work`, `--restart
+unless-stopped`, `--network none`, the owner label and
+`qits.system.runner.keeper=release-work`, no lease label). A bound work or git
+volume is `docker volume create --driver local --opt type=none --opt o=bind
+--opt device=<dir>` with the owner and work-key labels. On ZFS every container
+exit syncs the upper filesystem (0.4-53 s on ws-proof), and the helpers were
+three exits on the critical path of every release lease. The keeper is made
+again when it is missing, stopped or of another image than the runner's own,
+never while an rm runs in it. An exec that times out is killed in it with
+`pkill -KILL -f`. Purge (`purgeOver`): an rm of the key at work in the keeper
+(`docker top <keeper> -o pid,args`) is waited for (`... still purges the
+release work directory <key>`, unsettled words). So is a purge helper an older
+runner left, found by its mount and args; a stopped one is removed. A
+half-removed directory is removed again before `ensure` makes it. The leftover
+sweep never removes a container with the keeper label. Tests: the new
+`ReleaseWorkTest` cases, `volumes/keeper_test.go`.
 
 **TargetVolumes** (`cb3d718`, `e449e42`): `exists(name, deadline)`;
 `ensureWork`/`ensureNode` wrapped with `Worded(..., "volume create", ...)`.
@@ -590,13 +603,15 @@ output was:\n...`, since the removal destroys the only copy; a failed
 removal that is not "not found" is a WARN. Then the strays: the runner's own
 containers (owner label) that carry no work label are removed only once seen
 for `max(10 min, 2 x docker deadline)` (`STRAY_AFTER`), remembered by id
-across estates, so a helper at work is left alone. A listing docker does not
+across estates, so a helper at work is left alone. One with the keeper label
+(`qits.system.runner.keeper`, the release work keeper, qits-5028) is never a
+stray. A listing docker does not
 answer removes nothing this time (`system-runner removes no other leftover
 this time: ...`). Test: `EstateReconcileTest.aContainerOfTheRunnersThatBelongsToNoLeaseIsRemovedOnlyAfterAWhile`
 and the removal parts of `aContainerDockerDoesNotAnswerForNeitherHoldsTheReportUpNorIsTakenForGone`.
 
 **Purge** (`cb3d718`, `e449e42`): the release work directory's purge goes
-through ReleaseWork (leases); its helper has a name of its own and the
+through ReleaseWork (leases); its rm runs in the release work keeper (qits-5028) and the
 directory is not made again before the purge is over (see leases). Where the
 Go purge calls into the release work, use the leases area's function for it
 rather than a second copy.

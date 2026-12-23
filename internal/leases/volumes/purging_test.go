@@ -9,7 +9,7 @@ import (
 
 func (fx *fixture) removes() int {
 	n := 0
-	for _, r := range fx.runs() {
+	for _, r := range fx.execs() {
 		if slices.Contains(r, Remove) {
 			n++
 		}
@@ -47,7 +47,7 @@ func TestAPurgeBegunForgetsTheVolumeAndAsksDockerAgain(t *testing.T) {
 		t.Fatal(why)
 	}
 	if fx.removes() != 1 {
-		t.Fatal("the half removed directory is removed before it is made again", fx.runs())
+		t.Fatal("the half removed directory is removed before it is made again", fx.execs())
 	}
 }
 
