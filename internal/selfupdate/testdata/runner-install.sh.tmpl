@@ -2,13 +2,13 @@
 # Installs (or replaces) {{NAME_PREFIX}} on this host: ONE docker container, supervised by docker's
 # own restart policy. For any Linux host with docker, run by root or by a user who may use docker.
 #
-# THIS SCRIPT IS RENDERED BY THE SERVER THE RUNNER REGISTERS WITH, from qits-runner-toolkit's
-# template (eu/wohlben/qits/runner/toolkit/install/runner-install.sh.tmpl, filled by
-# InstallScript.script). Every name in it is derived from the runner's RunnerIdentity, the same
-# value the runner derives its own names from, and only the image is a value the server pins. Its
-# `docker run` is the container contract a runner also rolls itself over into
-# (LifecycleArgv.runSuccessor): the toolkit's InstallScriptContractTest runs this script against a
-# stub docker and holds the two to one argv, element for element, so change them together.
+# THIS SCRIPT IS RENDERED BY THE SERVER THE RUNNER REGISTERS WITH, qits-system-goservice, from its
+# template (internal/runner/runner-install.sh.tmpl, filled by InstallScript.render). Every name in
+# it is derived from the runner's identity (qits-system-golib's protocol constants), the same values
+# the Go runner, qits-system-runner-godaemon, derives its own names from, and only the image is a
+# value the server pins. Its `docker run` is the container contract the runner also rolls itself
+# over into (selfupdate.RunSuccessor): the runner's installscript_test.go runs this script against
+# a stub docker and holds the two to one argv, element for element, so change them together.
 #
 # Not run by hand: {{PAGE}} hands out ONE LINE that pipes qits-onboarding's public one-line script
 # into `sudo env QITS_ONBOARDING_TOKEN=... {{ENV_PREFIX}}URL=... {{ENV_PREFIX}}ID=...
@@ -144,7 +144,7 @@ main() {
   # starts its workloads and, when told to update, its own successor; the volume holds its client.
   # No --network: docker's default bridge. The runner's own label is {{LABEL_ROOT}}.process — never
   # {{LABEL_ROOT}}, which the runner's boot sweep removes. The three values go in the order
-  # LifecycleArgv.runSuccessor writes a successor's environment (sorted by name), the token last, so
+  # selfupdate.RunSuccessor writes a successor's environment (sorted by name), the token last, so
   # the two compare element for element.
   set -- \
     -d \

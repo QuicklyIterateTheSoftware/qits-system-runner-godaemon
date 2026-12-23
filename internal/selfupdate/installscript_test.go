@@ -27,7 +27,7 @@ const (
 	installID    = "3f2a9c1e-0000-4000-8000-000000000001"
 	installID8   = "3f2a9c1e"
 	installVer   = "2026.1222.130709"
-	installImage = "registry.qits.example.eu/qits/qits-system-runner:" + installVer
+	installImage = "registry.qits.example.eu/qits/qits-system-runner-go:" + installVer
 )
 
 // The blocks qits-system-goservice's install.go renders for {{KERNEL_LOG}} and
