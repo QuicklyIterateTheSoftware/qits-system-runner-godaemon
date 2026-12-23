@@ -68,8 +68,11 @@ type Domain interface {
 // Lifecycle is the node half of the session's lifecycle frames. Java:
 // NodeLifecycle (SelfUpdate + Decommission + Housekeeping).
 type Lifecycle interface {
-	// Upgrade starts the rollover to the pinned version; the ledger is already draining.
-	Upgrade(ctx context.Context, u protocol.Upgrade)
+	// Upgrade takes the host's pin: a rollover to another version (which drains
+	// intake), or the runner's own version, which calls a pending rollover off
+	// (and serves intake again). It must not block: the docker work runs on the
+	// lifecycle's own goroutine.
+	Upgrade(ctx context.Context, u protocol.Upgrade, intake runner.Intake)
 	// Retire reports whether to leave (exit 0) on a SUPERSEDED Retire.
 	Retire(ctx context.Context, r protocol.Retire) bool
 	// Leave takes this container's restart policy away before the exit.
@@ -464,9 +467,12 @@ func (r *Runtime) lifecycle(ctx context.Context, f protocol.Frame) bool {
 		if m.SHA256 != nil && strings.TrimSpace(*m.SHA256) == "" {
 			m.SHA256 = nil
 		}
-		r.ledger.Drain()
+		// The lifecycle decides whether intake drains: an Upgrade to the runner's own
+		// version is the pin coming back, which calls a pending rollover off.
 		if r.o.Lifecycle != nil {
-			go r.o.Lifecycle.Upgrade(ctx, m)
+			r.o.Lifecycle.Upgrade(ctx, m, r.ledger.Rollover())
+		} else if m.Version == nil || *m.Version != r.o.Version {
+			r.ledger.DrainForRollover()
 		}
 	case protocol.Retire:
 		if m.Kind == protocol.RetireDeleted {

@@ -30,10 +30,16 @@ func (s *Stub) warn(what string) {
 	s.once.Warn(s.env.Logger(area), runner.NotPorted(area, what).Error())
 }
 
-func (s *Stub) Upgrade(_ context.Context, u protocol.Upgrade) {
+func (s *Stub) Upgrade(_ context.Context, u protocol.Upgrade, intake runner.Intake) {
 	v := "null"
 	if u.Version != nil {
 		v = *u.Version
+	}
+	if v == s.env.Version {
+		return
+	}
+	if intake != nil {
+		intake.Drain()
 	}
 	s.warn("the rollover to " + v + "; the runner stays draining until it is replaced by hand")
 }

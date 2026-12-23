@@ -3,6 +3,8 @@ package session
 import (
 	"slices"
 	"sync"
+
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/runner"
 )
 
 // Ledger is the slot ledger: which leases hold a slot, and whether to send a
@@ -16,6 +18,7 @@ type Ledger struct {
 	outstanding        bool
 	parked             bool
 	draining           bool
+	rollover           bool
 	backlogSinceReserv bool
 	held               []string
 	carried            []string
@@ -79,19 +82,42 @@ func (l *Ledger) Released(workID string) bool {
 	return l.decide()
 }
 
-// Drain stops every future Reserve, for good (an Upgrade).
+// Drain stops every future Reserve, for good (a decommission, revoked credentials).
 func (l *Ledger) Drain() {
 	l.mu.Lock()
 	l.draining = true
 	l.mu.Unlock()
 }
 
-// Draining reports Drain.
+// DrainForRollover stops every future Reserve while a rollover is under way;
+// Serve undoes it.
+func (l *Ledger) DrainForRollover() {
+	l.mu.Lock()
+	l.rollover = true
+	l.mu.Unlock()
+}
+
+// Serve undoes DrainForRollover (a rollover called off). A Drain for good stays.
+func (l *Ledger) Serve() {
+	l.mu.Lock()
+	l.rollover = false
+	l.mu.Unlock()
+}
+
+// Draining reports Drain or DrainForRollover.
 func (l *Ledger) Draining() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.draining
+	return l.draining || l.rollover
 }
+
+// Rollover is the ledger as the rollover's intake: Drain is DrainForRollover.
+func (l *Ledger) Rollover() runner.Intake { return rolloverIntake{l} }
+
+type rolloverIntake struct{ l *Ledger }
+
+func (i rolloverIntake) Drain() { i.l.DrainForRollover() }
+func (i rolloverIntake) Serve() { i.l.Serve() }
 
 // Suspend is a closed session: no slots until the next Ack, and everything
 // held is carried into the next Hello.
@@ -159,7 +185,7 @@ func (l *Ledger) Slots() int {
 }
 
 func (l *Ledger) decide() bool {
-	if l.draining || l.outstanding || l.parked || len(l.held) >= l.slots || l.backlog <= 0 {
+	if l.draining || l.rollover || l.outstanding || l.parked || len(l.held) >= l.slots || l.backlog <= 0 {
 		return false
 	}
 	l.outstanding = true

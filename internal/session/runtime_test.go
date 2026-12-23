@@ -167,6 +167,27 @@ func TestASelfUpdatingRunnerDrainsOnAnUpgradeAndReadsABlankDigestAsNone(t *testi
 	}
 }
 
+// qits-4786: the pin back at the runner's own version reaches the lifecycle,
+// which calls the pending rollover off; the session drains nothing itself, and
+// the ledger serves: a Backlog asks for work again.
+func TestAnOwnVersionUpgradeAfterAPendingRolloverLeavesTheLedgerServing(t *testing.T) {
+	h := start(t, nil)
+	c := h.host.accept()
+	next[protocol.Hello](t, c)
+	c.send(t, ack(1))
+	c.send(t, protocol.Upgrade{Version: protocol.Ptr("2027.1.1"), Image: protocol.Ptr("r/qits/qits-system-runner:2027.1.1")})
+	eventually(t, "the drain", h.rt.Ledger().Draining)
+	c.send(t, protocol.Upgrade{Version: protocol.Ptr(ownVersion), Image: protocol.Ptr("r/qits/qits-system-runner:" + ownVersion)})
+	eventually(t, "the own-version upgrade", func() bool {
+		h.life.mu.Lock()
+		defer h.life.mu.Unlock()
+		return len(h.life.upgrades) == 2
+	})
+	eventually(t, "serving", func() bool { return !h.rt.Ledger().Draining() })
+	c.send(t, protocol.Backlog{Queued: 1})
+	next[protocol.Reserve](t, c)
+}
+
 func TestTheHostClosingRunnerDeletedDecommissionsAtOnce(t *testing.T) {
 	h := start(t, nil)
 	h.host.rejectWith.Store(DeletedReason)

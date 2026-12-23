@@ -133,6 +133,16 @@ type TeardownItem struct {
 	Name string
 }
 
+// Intake is the session's intake of new work as a rollover sees it: the
+// rollover closes it while it is under way (no Reserve goes out) and opens it
+// again when it is called off. A drain for good (a decommission, revoked
+// credentials) is not the rollover's to undo, and Serve leaves it. Both are
+// idempotent and safe for concurrent use.
+type Intake interface {
+	Drain()
+	Serve()
+}
+
 // SuccessorNetworking is how a successor runner container is networked:
 // its --dns servers and the networks it joins. Java: SuccessorNetworking.
 type SuccessorNetworking struct {

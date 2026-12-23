@@ -226,6 +226,10 @@ type fixture struct {
 	helper   string
 	mu       sync.Mutex
 	seq      int
+	// clock is the area's Now while set; kicked the leases it kicked; askAgain its Options.AskAgain.
+	clock    time.Time
+	kicked   []runner.LeaseID
+	askAgain time.Duration
 	a        *nodemirror.Area
 }
 
@@ -251,7 +255,7 @@ func newFixtureWithin(t *testing.T, within time.Duration) *fixture {
 // area is a new area over the same node and state directory: a restarted runner.
 func (f *fixture) area() *nodemirror.Area {
 	env := runner.Env{Settings: settings.Settings{RunnerID: target, StateDir: f.stateDir}, Docker: f.d,
-		Log: slog.New(f.logs)}
+		Log: slog.New(f.logs), Now: f.now, Kick: f.kick}
 	helpers := volumes.NewHelpers(target, f.d, nil)
 	helpers.Suffix = func() string {
 		f.mu.Lock()
@@ -261,12 +265,33 @@ func (f *fixture) area() *nodemirror.Area {
 	}
 	a, err := nodemirror.New(env, nodemirror.Options{Plane: f.plane, Registry: f.registry,
 		HelperImage: func(context.Context) string { return f.helper }, Probe: f.probe.probe, Helpers: helpers,
-		LookEvery: -1})
+		LookEvery: -1, AskAgain: f.askAgain})
 	if err != nil {
 		f.t.Fatal(err)
 	}
 	f.t.Cleanup(a.Stop)
 	return a
+}
+
+func (f *fixture) now() time.Time {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.clock.IsZero() {
+		return time.Now()
+	}
+	return f.clock
+}
+
+func (f *fixture) kick(ids ...runner.LeaseID) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.kicked = append(f.kicked, ids...)
+}
+
+func (f *fixture) kicks() []runner.LeaseID {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]runner.LeaseID(nil), f.kicked...)
 }
 
 func (f *fixture) converge(m *protocol.NodeMirror, resets *protocol.NodeMirrorResets) {

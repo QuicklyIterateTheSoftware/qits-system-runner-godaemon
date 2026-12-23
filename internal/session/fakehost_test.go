@@ -202,10 +202,17 @@ type fakeLifecycle struct {
 	decomErr  error
 }
 
-func (l *fakeLifecycle) Upgrade(_ context.Context, u protocol.Upgrade) {
+// Upgrade keeps selfupdate's contract on intake: another version drains it,
+// the runner's own (ownVersion, the harness's) serves it again.
+func (l *fakeLifecycle) Upgrade(_ context.Context, u protocol.Upgrade, intake runner.Intake) {
 	l.mu.Lock()
 	l.upgrades = append(l.upgrades, u)
 	l.mu.Unlock()
+	if u.Version != nil && *u.Version == ownVersion {
+		intake.Serve()
+	} else {
+		intake.Drain()
+	}
 }
 func (l *fakeLifecycle) Retire(context.Context, protocol.Retire) bool { return l.retire }
 func (l *fakeLifecycle) Leave(context.Context) {
@@ -226,6 +233,8 @@ func (l *fakeLifecycle) Decommission(ctx context.Context, _ []runner.TeardownIte
 	l.decom++
 	l.mu.Unlock()
 }
+
+const ownVersion = "2026.1222.1"
 
 type harness struct {
 	host   *fakeHost
@@ -250,7 +259,7 @@ func start(t *testing.T, tweak func(*settings.Settings)) *harness {
 		tweak(&s)
 	}
 	h := &harness{host: host, domain: newFakeDomain(), life: &fakeLifecycle{retire: true}, s: s, done: make(chan struct{})}
-	h.rt = New(Options{Settings: s, Version: "2026.1222.1", Domain: h.domain, Lifecycle: h.life,
+	h.rt = New(Options{Settings: s, Version: ownVersion, Domain: h.domain, Lifecycle: h.life,
 		Log: logging.Discard(), Host: HostFacts{Docker: true, Arch: "amd64", OS: "linux"}})
 	ctx, cancel := context.WithCancel(context.Background())
 	h.cancel = cancel

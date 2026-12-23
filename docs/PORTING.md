@@ -190,7 +190,7 @@ resolvers, memory limit/generation); failures and pulls come from Outcomes.
 | `docker`                      | `Housekeeping.Docker` -> one `docker-result`                              |
 | `exec`                        | `Leases.Exec` -> one `exec-result`; after CANCEL, `Kick(lease)`            |
 | first Ack of the process      | `SelfUpdate.RemovePredecessors`, then `Housekeeping.Start`                 |
-| `upgrade` (SELF_UPDATE=true)  | ledger drains, `SelfUpdate.Upgrade(u)` (sha256 "" already nil)             |
+| `upgrade` (SELF_UPDATE=true)  | `SelfUpdate.Upgrade(u, ledger.Rollover())` (sha256 "" already nil): drains the ledger for another version, calls a pending rollover off and serves again for its own (qits-4786) |
 | `retire` SUPERSEDED           | `SelfUpdate.Retire(r)`: true -> `SelfUpdate.Leave`, exit 0                |
 | `retire` DELETED, close 1008 `RUNNER_DELETED` | `Dispatcher.OnDecommission` (ends with `Edge.(dispatch.NetworkLeaver).LeaveNetwork`, qits-4390, whatever came before), `SelfUpdate.Halt`/`Housekeeping.Stop`, `SelfUpdate.Decommission(Dispatcher.Teardown())`, exit 0 |
 | invalid_client streak         | `Halt`, `SelfUpdate.Leave`, exit 0, nothing removed                       |
@@ -298,7 +298,7 @@ HostUsageTest, OwnResourcesTest.
 | NodeLifecycle | — (`wiring.lifecycle` composes selfupdate + housekeeping) |
 
     type SelfUpdate interface {
-        Upgrade(ctx, u protocol.Upgrade); Retire(ctx, r protocol.Retire) bool
+        Upgrade(ctx, u protocol.Upgrade, intake runner.Intake); Retire(ctx, r protocol.Retire) bool
         Leave(ctx); Poke(); RemovePredecessors(ctx); Halt()
         Decommission(ctx, teardown []runner.TeardownItem)
     }
@@ -368,6 +368,7 @@ NodeMirrorPlane, NodeImages, NodeGitObjectsView. `Converge(ctx, ack)` (nil or
 all-false mirror is off; resets by generation), `Checks()` ("nodeMirror"),
 `Teardown()` (containers first, then state and git routing volumes; the
 dispatcher puts volumes last), `Stop()`. Never log `NodeMirror.ClientSecret`.
+Diverges from the Java (qits-4677): where NodeGitObjectsView takes a docker that did not answer as no mount, the Go `GitWaits` makes the lease later and asks again (3 attempts within 30 s), and only a real no is final.
 
 ### facts — `internal/facts`
 
