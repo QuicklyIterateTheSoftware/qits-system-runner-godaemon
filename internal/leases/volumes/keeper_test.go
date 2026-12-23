@@ -205,14 +205,29 @@ func TestAKillMatchesItsOwnExecAndNoOther(t *testing.T) {
 	if !git.MatchString(cmdline("/bin/sh", "-c", Mkdir, "sh", k, "git")) || git.MatchString(cmdline("/bin/sh", "-c", Mkdir, "sh", k)) {
 		t.Fatal(KillPattern(Mkdir, k, "git"))
 	}
+	// the script's newlines printed as '?': the pattern anchors at the end
+	questioned := func(argv ...string) string {
+		return strings.NewReplacer("\x00", " ", "\n", "?").Replace(strings.Join(argv, "\x00"))
+	}
+	mkdir := regexp.MustCompile(KillPattern(Mkdir, k))
+	if !mkdir.MatchString(questioned("/bin/sh", "-c", Mkdir, "sh", k)) || !git.MatchString(questioned("/bin/sh", "-c", Mkdir, "sh", k, "git")) ||
+		!rm.MatchString(questioned("/bin/sh", "-c", Remove, "sh", k)) {
+		t.Fatal("a '?' for the newline")
+	}
+	// the git mkdir is another exec; any shell of the key is the one at work, its lock serialises them
+	if mkdir.MatchString(questioned("/bin/sh", "-c", Mkdir, "sh", k, "git")) {
+		t.Fatal("another exec of the key")
+	}
 }
 
 func TestAPurgeIsReadOffTheKeepersProcesses(t *testing.T) {
 	for line, want := range map[string]string{
-		`/bin/sh -c rm -rf -- "/work/$1"? sh rel-a-rr-1`:      "rel-a-rr-1",
-		"rm -rf -- /work/rel-b-rr-2":                          "rel-b-rr-2",
-		"/bin/sh -c " + Keep:                                  "",
-		"sleep 3600":                                          "",
+		`/bin/sh -c rm -rf -- "/work/$1"? sh rel-a-rr-1`: "rel-a-rr-1",
+		`/bin/sh -c rm -rf -- "/work/$1"  sh rel-e-rr-5`: "rel-e-rr-5",
+		"ps -o pid,args":             "",
+		"rm -rf -- /work/rel-b-rr-2": "rel-b-rr-2",
+		"/bin/sh -c " + Keep:         "",
+		"sleep 3600":                 "",
 		"/bin/sh -c set -e?chown 0:0 /work?... sh rel-c-rr-3": "",
 		"rm -rf -- /elsewhere/rel-d":                          "",
 	} {
@@ -230,8 +245,5 @@ func TestTheBoundVolumeCreateIsBelted(t *testing.T) {
 	}
 	if _, err := BoundVolumeCreate(a, "-v", "/a", nil); err == nil {
 		t.Fatal("an option-shaped name")
-	}
-	if _, err := Top(a, "--all"); err == nil {
-		t.Fatal("an option-shaped reference")
 	}
 }

@@ -183,8 +183,21 @@ func (fx *fixture) setImage(i string) { fx.mu.Lock(); fx.image = i; fx.mu.Unlock
 
 func (fx *fixture) advance(d time.Duration) { fx.mu.Lock(); fx.at = fx.at.Add(d); fx.mu.Unlock() }
 
-// execs is every docker exec, without the binary.
-func (fx *fixture) execs() [][]string { return fx.f.CallsOf("exec") }
+// execs is every docker exec but the looks at the keeper's processes, without the binary.
+func (fx *fixture) execs() [][]string {
+	var out [][]string
+	for _, e := range fx.f.CallsOf("exec") {
+		if !slices.Equal(e[2:], PsLook) {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// looks is every look at the keeper's processes.
+func (fx *fixture) looks() [][]string {
+	return slices.DeleteFunc(fx.f.CallsOf("exec"), func(e []string) bool { return !slices.Equal(e[2:], PsLook) })
+}
 
 // helpers is every run of a short helper container: none since qits-5028.
 func (fx *fixture) helpers() [][]string {
@@ -518,6 +531,17 @@ func TestADirectoryIsNotMadeAgainWhileItsPurgeRunsAndThenFromNothing(t *testing.
 	}
 	if fx.w.Made(key) || len(fx.execs()) != n {
 		t.Fatal("nothing is made beside it")
+	}
+	looks := fx.looks()
+	eq(t, []string{"exec", keeper, "ps", "-o", "pid,args"}, looks[len(looks)-1]) // the image's ps, never docker top
+	for _, c := range fx.f.Calls() {
+		if c[0] == "top" {
+			t.Fatal(c)
+		}
+	}
+	fx.f.Processes(keeper, "/bin/sh -c "+Keep, `/bin/sh -c rm -rf -- "/work/$1"  sh `+key) // its newline as a space
+	if why := fx.w.Ensure(ctx, fx.d.Driver, key, deadline); !strings.Contains(why, "still purges") {
+		t.Fatal(why)
 	}
 	fx.f.Processes(keeper, "/bin/sh -c "+Keep, "rm -rf -- /work/"+key) // the shell became its rm
 	if why := fx.w.Ensure(ctx, fx.d.Driver, key, deadline); !strings.Contains(why, "still purges") {

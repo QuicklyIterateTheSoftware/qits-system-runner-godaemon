@@ -237,11 +237,18 @@ func (w *ReleaseWork) killLater(pattern string) {
 	}()
 }
 
+// PsLook is how the keeper's processes are read: `docker exec <keeper> ps -o
+// pid,args`, the image's own busybox ps. Never `docker top`, which runs the
+// docker host's ps with those options, and a host ps that rejects -o (busybox,
+// no procps) would fail every release lease of the target.
+var PsLook = []string{"ps", "-o", "pid,args"}
+
 // purgeInKeeper is the key an rm of a purge runs for in the keeper (workKey's
 // alone when given), "" when none; why not when docker cannot say. A keeper
-// that is not there or does not run purges nothing.
+// that is not there or does not run purges nothing. The look is itself an
+// exec, and no purge.
 func (w *ReleaseWork) purgeInKeeper(ctx context.Context, workKey string) (string, string) {
-	argv, err := Top(w.docker.Argv, w.Keeper())
+	argv, err := w.docker.Argv.Exec(w.Keeper(), PsLook)
 	if err != nil {
 		return "", err.Error()
 	}
@@ -255,7 +262,7 @@ func (w *ReleaseWork) purgeInKeeper(ctx context.Context, workKey string) (string
 	for i, line := range strings.Split(r.Stdout, "\n") {
 		words := strings.Fields(line)
 		if i == 0 || len(words) < 2 {
-			continue // the header
+			continue // the header, PID COMMAND
 		}
 		if key := PurgeKey(words[1:]); key != "" && (workKey == "" || key == workKey) {
 			return key, ""
@@ -265,9 +272,9 @@ func (w *ReleaseWork) purgeInKeeper(ctx context.Context, workKey string) (string
 }
 
 // PurgeKey is the key an rm of Remove is for, given one process's command
-// line in words: the shell `/bin/sh -c rm -rf -- "<Root>/$1" sh <key>` (its
-// newline as ps prints it), or the rm the shell became, `rm -rf -- <Root>/<key>`.
-// "" for any other process.
+// line in words: the shell `/bin/sh -c rm -rf -- "<Root>/$1" sh <key>`, its
+// newline printed as '?' or a space, or the rm the shell became,
+// `rm -rf -- <Root>/<key>`. "" for any other process.
 func PurgeKey(words []string) string {
 	n := len(words)
 	if n == 4 && words[0] == "rm" && words[1] == "-rf" && words[2] == "--" && strings.HasPrefix(words[3], Root+"/") {

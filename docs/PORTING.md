@@ -554,7 +554,8 @@ three exits on the critical path of every release lease. The keeper is made
 again when it is missing, stopped or of another image than the runner's own,
 never while an rm runs in it. An exec that times out is killed in it with
 `pkill -KILL -f`. Purge (`purgeOver`): an rm of the key at work in the keeper
-(`docker top <keeper> -o pid,args`) is waited for (`... still purges the
+(`docker exec <keeper> ps -o pid,args`, the image's busybox ps; never `docker
+top`, which runs the docker host's ps) is waited for (`... still purges the
 release work directory <key>`, unsettled words). So is a purge helper an older
 runner left, found by its mount and args; a stopped one is removed. A
 half-removed directory is removed again before `ensure` makes it. The leftover

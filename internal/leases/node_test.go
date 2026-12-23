@@ -162,7 +162,7 @@ func (n *node) answer(args []string) (fakedocker.Answer, bool) {
 	last := plain[len(plain)-1]
 	// a container the fake's own model runs (the release work keeper's run -d, qits-5028)
 	ref := last
-	if (key == "exec" || key == "top") && len(plain) > 1 {
+	if key == "exec" && len(plain) > 1 {
 		ref = plain[1]
 	}
 	if n.find(ref) == nil && n.fake.Holds(ref) {

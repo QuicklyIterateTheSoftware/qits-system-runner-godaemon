@@ -8,9 +8,9 @@ import (
 	"qits.wohlben.eu/qits-integrations-golib/docker"
 )
 
-// The release work's own command lines (qits-5028), belted as
-// integrations-golib's Argv belts its own: the two verbs it has no builder
-// for, a bound volume create and a top.
+// The release work's own command line (qits-5028), belted as
+// integrations-golib's Argv belts its own: the one it has no builder for, a
+// bound volume create.
 
 // BoundVolumeCreate is `volume create --driver local --opt type=none --opt
 // o=bind --opt device=<device> (--label K=V)* <name>`: a local volume bound to
@@ -36,13 +36,4 @@ func BoundVolumeCreate(a docker.Argv, name, device string, labels []docker.KeyVa
 		argv = append(argv, "--label", l.Key+"="+l.Value)
 	}
 	return append(argv, name), nil
-}
-
-// Top is `top <reference> -o pid,args`: every process of a container with
-// its whole command line, as the host's ps prints it (qits-5028).
-func Top(a docker.Argv, reference string) ([]string, error) {
-	if _, err := docker.RequireReference(reference); err != nil {
-		return nil, err
-	}
-	return []string{a.Binary, "top", reference, "-o", "pid,args"}, nil
 }

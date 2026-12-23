@@ -21,8 +21,8 @@
 //     container is running, an attached one exited (SetState changes it);
 //     inspect renders its format over the container (.State.Status,
 //     .Config.Image, .Config.Labels, .Args, .Name; json), exec into one that
-//     does not run is docker's refusal, and top lists the processes Processes
-//     gave it. Inspect, exec and top of a container the fake does not hold
+//     does not run is docker's refusal, and exec of `ps -o pid,args` lists
+//     the processes Processes gave it. Inspect and exec of a container the fake does not hold
 //     answer exit 0 and silence, unless Modelled made them docker's "no such"
 //     (qits-5028). Every other verb answers exit 0 and silence.
 //
@@ -94,7 +94,7 @@ func New() *Fake {
 	}
 }
 
-// Modelled makes inspect, exec and top of a container the fake does not hold
+// Modelled makes inspect and exec of a container the fake does not hold
 // answer as docker does, "No such container", instead of exit 0 and silence.
 func (f *Fake) Modelled() *Fake {
 	f.mu.Lock()
@@ -133,7 +133,7 @@ func (f *Fake) Image(name string) string {
 	return f.images[name]
 }
 
-// Processes is what top lists of a container: each the args of one process.
+// Processes is what `exec <container> ps -o pid,args` lists: each the args of one process.
 func (f *Fake) Processes(name string, args ...string) *Fake {
 	f.mu.Lock()
 	f.procs[name] = append([]string(nil), args...)
@@ -487,12 +487,7 @@ func (f *Fake) model(args []string) Answer {
 		if len(args) < 2 {
 			return Answer{}
 		}
-		return f.exec(args[1])
-	case "top":
-		if len(args) < 2 {
-			return Answer{}
-		}
-		return f.top(args[1])
+		return f.exec(args[1], args[2:])
 	case "ps":
 		return Answer{Out: lines(list(f.containers, args[1:]))}
 	case "rm":
@@ -599,28 +594,22 @@ func (f *Fake) inspect(args []string) Answer {
 	return Answer{Out: out.String() + "\n"}
 }
 
-// exec runs nothing: docker's refusal for a container that does not run, else silence.
-func (f *Fake) exec(ref string) Answer {
+// exec runs nothing: docker's refusal for a container that does not run,
+// busybox ps's table of the processes Processes gave it for `ps -o pid,args`,
+// else silence.
+func (f *Fake) exec(ref string, command []string) Answer {
 	if a, done := f.noSuch(ref); done {
 		return a
 	}
 	if s := f.states[ref]; s != "" && s != "running" {
 		return Answer{Code: 1, Err: "Error response from daemon: container " + ref + " is not running\n"}
 	}
-	return Answer{}
-}
-
-// top is ps -o pid,args's table of the processes Processes gave the container.
-func (f *Fake) top(ref string) Answer {
-	if a, done := f.noSuch(ref); done {
-		return a
+	if len(command) != 3 || command[0] != "ps" || command[1] != "-o" || command[2] != "pid,args" {
+		return Answer{}
 	}
-	if s := f.states[ref]; s != "" && s != "running" {
-		return Answer{Code: 1, Err: "Error response from daemon: container " + ref + " is not running\n"}
-	}
-	out := "PID                 COMMAND\n"
+	out := "PID   COMMAND\n"
 	for i, p := range f.procs[ref] {
-		out += itoa(4000+i) + "                " + p + "\n"
+		out += itoa(4000+i) + "  " + p + "\n"
 	}
 	return Answer{Out: out}
 }
