@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -692,3 +694,50 @@ func TestTheMountsLabelOfAReleaseLeaseGainsTheMountPolicyOnlyWhenItHasOne(t *tes
 		t.Fatal("a workspace's is")
 	}
 }
+
+// ws-proof 2026-12-22 22:35Z: docker was already removing the --rm helper when
+// the background rm came; that is the helper going, not a fault worth a WARN.
+func TestAHelperDockerIsAlreadyRemovingIsNoWarning(t *testing.T) {
+	for _, tc := range []struct {
+		stderr string
+		warns  bool
+	}{
+		{"Error response from daemon: removal of container %s is already in progress", false},
+		{"Error response from daemon: No such container: %s", false},
+		{"Error response from daemon: something else about %s", true},
+	} {
+		f := fakedocker.New()
+		d := f.Docker(time.Second)
+		var buf strings.Builder
+		var mu sync.Mutex
+		log := slog.New(slog.NewTextHandler(writerFunc(func(p []byte) (int, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return buf.Write(p)
+		}), nil))
+		h := NewHelpers(target, d, log)
+		name := h.Name("qits-system-runner-first-run-r1")
+		f.Hang("run-rm", time.Second)
+		f.AnswerFor("rm", name, 1, "", fmt.Sprintf(tc.stderr, name))
+		done := make(chan struct{})
+		h.removed = func(string, runner.DockerResult) { close(done) }
+		if r := h.Run(context.Background(), h.Removed("img", name).Entrypoint("/bin/true").Build(), 30*time.Millisecond); !r.TimedOut {
+			t.Fatalf("%+v", r)
+		}
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("never removed")
+		}
+		mu.Lock()
+		got := strings.Contains(buf.String(), "could not remove the helper")
+		mu.Unlock()
+		if got != tc.warns {
+			t.Fatalf("%q: warned %v, want %v: %s", tc.stderr, got, tc.warns, buf.String())
+		}
+	}
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (w writerFunc) Write(p []byte) (int, error) { return w(p) }
