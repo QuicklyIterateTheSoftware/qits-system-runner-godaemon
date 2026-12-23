@@ -34,16 +34,20 @@ type Timing struct {
 	LoginAbsentEvery time.Duration
 	// LoginPresentEvery is the next probe's delay while both are.
 	LoginPresentEvery time.Duration
+	// LoginUnknownEvery is the next probe's delay after one that got no answer
+	// (qits-4834): qits-system holds the last answer only for a while, so the
+	// next answer should come soon.
+	LoginUnknownEvery time.Duration
 	// SignInDeadline is how long a sign-in may wait for its person: the server's own deadline too.
 	SignInDeadline time.Duration
 	// BearerWait bounds the wait for the runner's bearer.
 	BearerWait time.Duration
 }
 
-// DefaultTiming is 5 min, 1 h, 10 min, as the Java.
+// DefaultTiming is 5 min, 1 h, 10 min, as the Java, and 1 min after a probe with no answer.
 func DefaultTiming() Timing {
-	return Timing{LoginAbsentEvery: 5 * time.Minute, LoginPresentEvery: time.Hour, SignInDeadline: 10 * time.Minute,
-		BearerWait: time.Minute}
+	return Timing{LoginAbsentEvery: 5 * time.Minute, LoginPresentEvery: time.Hour, LoginUnknownEvery: time.Minute,
+		SignInDeadline: 10 * time.Minute, BearerWait: time.Minute}
 }
 
 // Registry pulls an image under the runner's registry login: "" on success,
@@ -236,7 +240,8 @@ func (a *Area) ScheduleProbe(d time.Duration) {
 }
 
 // probeLogin probes now, sends loginState, and schedules the next: in
-// LoginAbsentEvery while either login is not PRESENT, else in LoginPresentEvery.
+// LoginAbsentEvery while either login is not PRESENT, else in LoginPresentEvery,
+// and in LoginUnknownEvery when either probe got no answer.
 func (a *Area) probeLogin() {
 	if a.env.Session == nil || !a.env.Session.Connected() {
 		return
@@ -266,6 +271,10 @@ func (a *Area) probeLogin() {
 	next := a.timing.LoginAbsentEvery
 	if state.Claude == protocol.LoginPresent && state.Kimi == protocol.LoginPresent {
 		next = a.timing.LoginPresentEvery
+	}
+	if (state.Claude == protocol.LoginUnknown || state.Kimi == protocol.LoginUnknown) &&
+		a.timing.LoginUnknownEvery > 0 && a.timing.LoginUnknownEvery < next {
+		next = a.timing.LoginUnknownEvery
 	}
 	a.ScheduleProbe(next)
 }
