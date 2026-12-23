@@ -13,6 +13,12 @@
 //   - a lease's work volume (/workspace): qits-system-runner-work-<workKey>-<id8>,
 //     labelled qits.system.runner=<id> and qits.system.runner.work-key=<workKey>,
 //     kept when its lease ends and removed only on a purge or at decommission;
+//   - a project's session volume (qits-4739), over the session files below
+//     /claude-home (slots.SessionFiles) of every WORKSPACE and DESK lease that
+//     names the project: qits-system-runner-sessions-<project>-<id8>, labelled
+//     qits.system.runner=<id> and qits.system.runner.project=<project>. It is
+//     no work volume: it outlives its leases and every purge, and goes only at
+//     decommission, which removes the volumes by the owner label;
 //   - the git routing volume (/run/qits-node): qits-system-runner-node-git-<id8>.
 //
 // The removed CI slot type's caches are removed once unused (RetiredCICaches).
@@ -42,6 +48,8 @@ const (
 	NodeGit   = "node-git"
 	// WorkKeyLabelSuffix is qits.system.runner.work-key's suffix.
 	WorkKeyLabelSuffix = "work-key"
+	// ProjectLabelSuffix is qits.system.runner.project's suffix.
+	ProjectLabelSuffix = "project"
 	// NoVolumes is the hash input's head for a lease that mounts no volume:
 	// what the removed CI branch hashed (qits-4010), kept so a running image
 	// build reads as current.
@@ -123,6 +131,9 @@ func (v *Volumes) Work(workKey string) (string, error) { return v.names.WorkVolu
 // WorkGit is qits-system-runner-work-<workKey>-git-<id8> (qits-3510).
 func (v *Volumes) WorkGit(workKey string) (string, error) { return v.names.WorkGitVolume(workKey) }
 
+// Sessions is qits-system-runner-sessions-<project>-<id8> (qits-4739).
+func (v *Volumes) Sessions(project string) (string, error) { return v.names.SessionVolume(project) }
+
 // IsWork reports whether name is spelled as one of this runner's work volumes.
 func (v *Volumes) IsWork(name string) bool { return v.names.IsWorkVolume(name) }
 
@@ -165,6 +176,8 @@ type Shape struct {
 	Preparer     bool
 	AgentVolumes bool
 	WorkVolume   bool
+	// Sessions is the session volume of the lease's project, "" for none.
+	Sessions string
 }
 
 func orDash(s string) string {
@@ -177,14 +190,19 @@ func orDash(s string) string {
 // AgentMountsHash is the mounts label's value of an agent type: its work
 // volume ("" for none) and the node's.
 func (v *Volumes) AgentMountsHash(workVolume string) string {
-	return hash(strings.Join([]string{orDash(workVolume), v.Credential(), v.M2(), v.Pnpm()}, "\n"))
+	return hash(v.agentMounts(workVolume))
+}
+
+func (v *Volumes) agentMounts(workVolume string) string {
+	return strings.Join([]string{orDash(workVolume), v.Credential(), v.M2(), v.Pnpm()}, "\n")
 }
 
 // MountsHash is the mounts label's value for a lease of shape: the
 // preparer's over the release work volume alone, a RELEASE lease's over its
 // work volume (and its mount policy when it has one, qits-3510), one that
 // mounts no volume over NoVolumes, an agent type's over its work volume and
-// the node's.
+// the node's. The session volume is in it only when the lease has a project
+// (qits-4739), so a container without one keeps the hash it was made with.
 func (v *Volumes) MountsHash(s Shape, workVolume string, mountPolicy *protocol.MountPolicy) string {
 	if s.Preparer {
 		return hash("PREPARER\n" + orDash(workVolume))
@@ -198,6 +216,9 @@ func (v *Volumes) MountsHash(s Shape, workVolume string, mountPolicy *protocol.M
 	}
 	if !s.AgentVolumes {
 		return hash(strings.Join([]string{NoVolumes, v.node("ci-git"), v.node("ci-m2"), v.node("ci-pnpm")}, "\n"))
+	}
+	if s.Sessions != "" {
+		return hash(v.agentMounts(workVolume) + "\n" + s.Sessions)
 	}
 	return v.AgentMountsHash(workVolume)
 }
@@ -314,6 +335,17 @@ func (v *Volumes) EnsureWork(ctx context.Context, driver docker.ContainersDriver
 	}
 	r := op(driver.EnsureVolume(ctx, docker.VolumeSpec{Name: name}, map[string]string{
 		identity.OwnerLabel(): v.targetID, identity.DriverNamespace() + WorkKeyLabelSuffix: workKey}, deadline))
+	return runner.Worded(r, "volume create", deadline)
+}
+
+// EnsureSessions makes the session volume of project, labelled; idempotent.
+func (v *Volumes) EnsureSessions(ctx context.Context, driver docker.ContainersDriver, project string, deadline time.Duration) docker.OpResult {
+	name, err := v.Sessions(project)
+	if err != nil {
+		return docker.OpResult{Detail: err.Error()}
+	}
+	r := op(driver.EnsureVolume(ctx, docker.VolumeSpec{Name: name}, map[string]string{
+		identity.OwnerLabel(): v.targetID, identity.DriverNamespace() + ProjectLabelSuffix: project}, deadline))
 	return runner.Worded(r, "volume create", deadline)
 }
 

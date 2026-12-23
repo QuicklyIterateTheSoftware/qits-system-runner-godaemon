@@ -3,10 +3,8 @@ package nodemirror
 import (
 	"context"
 	"fmt"
-	"strconv"
 	"strings"
 	"time"
-	"unicode"
 
 	"qits.wohlben.eu/qits-integrations-golib/docker"
 	"qits.wohlben.eu/qits-system-golib/protocol"
@@ -31,7 +29,7 @@ import (
 // takes no answer as no.
 
 // SubpathEngine is the first docker Engine whose --mount takes volume-subpath.
-const SubpathEngine = 26
+const SubpathEngine = runner.SubpathEngine
 
 const (
 	// AskAttempts is how often one lease's create asks docker what it sees of the mirror.
@@ -260,11 +258,7 @@ func (a *Area) Engine(ctx context.Context) *int {
 	if known != nil {
 		return known
 	}
-	answered := a.docker.RunWithin(ctx, a.docker.Argv.Version("{{.Server.Version}}"), a.askDeadline())
-	if !answered.OK() {
-		return nil
-	}
-	major := Major(answered.Stdout)
+	major := a.docker.ReadEngineMajor(ctx, a.askDeadline())
 	if major != nil {
 		a.mu.Lock()
 		a.engine = major
@@ -274,15 +268,4 @@ func (a *Area) Engine(ctx context.Context) *int {
 }
 
 // Major is the major version of docker's "26.1.5+dfsg1"; nil for anything else.
-func Major(version string) *int {
-	v := strings.TrimSpace(version)
-	end := 0
-	for end < len(v) && end < 4 && unicode.IsDigit(rune(v[end])) {
-		end++
-	}
-	if end == 0 || (end < len(v) && v[end] != '.') {
-		return nil
-	}
-	n, _ := strconv.Atoi(v[:end])
-	return &n
-}
+func Major(version string) *int { return runner.EngineMajor(version) }

@@ -602,3 +602,16 @@ func TestALookThatBeganBeforeAConvergenceDoesNotReleaseItsSlot(t *testing.T) {
 		t.Fatal("a look older than the convergence released its slot")
 	}
 }
+
+// qits-4739: only an engine too old to mount a volume subpath says no.
+func TestTheHelloSaysProjectSessionsUnlessTheEngineIsTooOld(t *testing.T) {
+	for version, want := range map[string]bool{"26.0.0": true, "29.8.1": true, "25.0.5": false, "": true, "dev": true} {
+		d, _ := newDispatcher(t, &slowLeases{})
+		d.env.Docker = runner.NewFakeDocker("docker", time.Second, func(context.Context, []string, time.Duration) docker.Separated {
+			return docker.Separated{Stdout: "id|node|systemd|" + version + "\n"}
+		})
+		if got := d.Capabilities(context.Background(), session.HostFacts{}).ProjectSessions; got != want {
+			t.Fatalf("docker %q: %v", version, got)
+		}
+	}
+}

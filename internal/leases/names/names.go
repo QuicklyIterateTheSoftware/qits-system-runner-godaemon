@@ -12,6 +12,7 @@
 //   - a lease's container: qits-system-runner-lease-<leaseId>-<id8>
 //   - a work volume: qits-system-runner-work-<workKey>-<id8>
 //   - a release request's git store: qits-system-runner-work-<workKey>-git-<id8>
+//   - a project's session files: qits-system-runner-sessions-<project>-<id8>
 //   - the login probe: qits-system-runner-login-probe-<id8>, and so on.
 //
 // Spelled here, not through identity.NodeName, which caps its purpose at 41
@@ -38,10 +39,18 @@ const IDPattern = "[a-z0-9][a-z0-9-]{0,99}"
 // WorkKey is a release request's work key (qits-3601). Java: LeaseExecs.WORK_KEY.
 var WorkKey = regexp.MustCompile(`^rel-[A-Za-z0-9][A-Za-z0-9_-]{0,95}$`)
 
+// ProjectID is a lease's project as the wire allows it (qits-4739).
+var ProjectID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
+
+// ProjectIDPattern is ProjectID's pattern, for refusals.
+const ProjectIDPattern = "[A-Za-z0-9][A-Za-z0-9_-]{0,63}"
+
 const (
 	Lease            = "lease"
 	Work             = "work"
 	GitSuffix        = "-git"
+	Sessions         = "sessions"
+	SessionFiles     = "session-files"
 	LoginProbe       = "login-probe"
 	FirstRun         = "first-run"
 	SignInPrefix     = "sign-in-"
@@ -187,6 +196,24 @@ func (n Names) WorkGitVolume(workKey string) (string, error) {
 		return "", err
 	}
 	return n.named(Work, key+GitSuffix), nil
+}
+
+// SessionVolume is qits-system-runner-sessions-<project>-<id8> (qits-4739). It
+// is 101 characters at most; a volume name may have 190.
+func (n Names) SessionVolume(project string) (string, error) {
+	if !ProjectID.MatchString(project) {
+		return "", fmt.Errorf("project '%s' cannot be part of a name (%s)", project, ProjectIDPattern)
+	}
+	return n.named(Sessions, project), nil
+}
+
+// SessionFiles is qits-system-runner-session-files-<id8>, the helper that
+// makes a session volume ready.
+func (n Names) SessionFiles() string { return n.Node(SessionFiles) }
+
+// IsSessionFiles reports whether container is one run of that helper.
+func (n Names) IsSessionFiles(container string) bool {
+	return strings.HasPrefix(container, n.SessionFiles()+"-")
 }
 
 // Node is qits-system-runner-<purpose>-<id8>.

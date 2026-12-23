@@ -93,6 +93,44 @@ func TestTheAgentTypesCreateExactlyTheRecordedArgv(t *testing.T) {
 	compare(t, "slot-policy-create-argv.txt", out.String())
 }
 
+// qits-4739: a lease that names its project has the session volume's paths
+// mounted writable below /claude-home, and is otherwise the lease it was.
+func TestAnAgentLeaseWithAProjectCreatesExactlyTheRecordedArgv(t *testing.T) {
+	var out strings.Builder
+	for _, typ := range []protocol.SlotType{protocol.SlotWorkspace, protocol.SlotDesk} {
+		p := Of(typ)
+		s := protocol.LeaseSpec{Image: registry + strings.ToLower(string(typ)) + ":1", Env: plainEnv(), User: ptr("1000"),
+			Limits: limits(), Project: ptr(project)}
+		c := cs(t, p, Options{Name: leaseName, Spec: s, Mounts: goldenMounts, LeaseNetwork: leases})
+		argv, err := docker.Argv{Binary: "docker"}.Create(ns, leaseName, c, map[string]string{ns.Prefix() + "spec-hash": "h1"},
+			p.Lifecycle(), docker.CreateOptions{Views: SessionViews("qits-system-runner-sessions-" + project + "-1a2b3c4d")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		out.WriteString("# " + string(typ) + " with a project\n" + strings.Join(argv, "\n") + "\n\n")
+	}
+	compare(t, "slot-policy-project-create-argv.txt", out.String())
+}
+
+func TestAProjectIsAnAgentLeasesAlone(t *testing.T) {
+	for _, typ := range []protocol.SlotType{protocol.SlotWorkspace, protocol.SlotDesk, protocol.SlotRelease} {
+		s := specU(imageOf(typ), envOf(typ), "1001")
+		s.Project = ptr(project)
+		why := refusal(Of(typ), entry(typ, s, keyOf(typ)), images)
+		if typ == protocol.SlotRelease {
+			eq(t, "project "+project+" is a WORKSPACE or DESK lease's alone, not a RELEASE lease's", why)
+			continue
+		}
+		eq(t, "", why)
+		for _, bad := range []string{"", "-a", "a/b", "a:b", "..", strings.Repeat("a", 65)} {
+			s.Project = &bad
+			if !refused(Of(typ), entry(typ, s, keyOf(typ))) {
+				t.Fatalf("%q is no project", bad)
+			}
+		}
+	}
+}
+
 func TestReleaseCreatesExactlyTheRecordedArgv(t *testing.T) {
 	artifacts := nodeArtifacts("172.30.0.1")
 	git := map[string]string{"QITS_NODE_GIT_URL": "http://172.30.0.1:47380/git/"}

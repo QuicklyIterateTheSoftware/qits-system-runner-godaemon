@@ -54,3 +54,14 @@ func TestAPurgeTellsTheReleaseWorkAndSkipsAVolumeHeldAgain(t *testing.T) {
 	equalSlices(t, []string{"purging rel-9", "purging rel-8", "kept rel-8", "purging rel-7"}, g.said)
 	equalSlices(t, []string{"rel-9"}, g.released)
 }
+
+// qits-4739: the purge of a work volume leaves the session volume of its
+// project, and one that names a session volume is refused.
+func TestAPurgeNeverRemovesASessionVolume(t *testing.T) {
+	f := newAreaFixture(nil, Options{WorkVolumes: &guarded{}})
+	f.fake.answer("docker volume rm", "")
+	e := protocol.Estate{Purges: []string{"qits-system-runner-work-ws-2-r1",
+		"qits-system-runner-sessions-0b7c1f0e-3f54-4f0e-9a55-0d5c2f6c9e11-r1"}}
+	equal(t, true, f.area.Purge(ctx, e) == nil)
+	equalSlices(t, []string{"docker volume rm qits-system-runner-work-ws-2-r1"}, f.fake.lines())
+}

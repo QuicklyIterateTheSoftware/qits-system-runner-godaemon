@@ -260,6 +260,9 @@ func (n *node) answer(args []string) (fakedocker.Answer, bool) {
 		if _, ok := vols[last]; !ok {
 			return fakedocker.Answer{Code: 1, Err: "Error response from daemon: get " + last + ": no such volume\n"}, true
 		}
+		if slices.Contains(plain, "{{.CreatedAt}}") {
+			return fakedocker.Answer{Out: "made-" + strconv.Itoa(n.fake.VolumeMade(last)) + "\n"}, true
+		}
 		if slices.Contains(plain, "{{.Mountpoint}}") {
 			return fakedocker.Answer{Out: "/var/lib/docker/volumes/" + last + "/_data\n"}, true
 		}

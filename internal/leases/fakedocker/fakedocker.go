@@ -73,6 +73,8 @@ type Fake struct {
 	procs      map[string][]string
 	volumes    map[string]map[string]string
 	volumeOpts map[string]map[string]string
+	// volumeMade is, by volume, which create made it (VolumeMade).
+	volumeMade map[string]int
 	modelled   bool
 	seq        int
 	// Started, when set, is called at the start of every call (after it is recorded).
@@ -91,6 +93,7 @@ func New() *Fake {
 		procs:      map[string][]string{},
 		volumes:    map[string]map[string]string{},
 		volumeOpts: map[string]map[string]string{},
+		volumeMade: map[string]int{},
 	}
 }
 
@@ -264,6 +267,14 @@ func (f *Fake) DropVolume(name string) *Fake {
 	delete(f.volumeOpts, name)
 	f.mu.Unlock()
 	return f
+}
+
+// VolumeMade tells one volume from a later one of the same name, as docker's
+// CreatedAt does: the number of the create that made it, 0 for a seeded one.
+func (f *Fake) VolumeMade(name string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.volumeMade[name]
 }
 
 // Containers is the containers now, by name, with their labels.
@@ -517,6 +528,8 @@ func (f *Fake) model(args []string) Answer {
 			if _, ok := f.volumes[last]; !ok {
 				f.volumes[last] = labelsOf(args[2:])
 				f.volumeOpts[last] = optionsOf(args[2:])
+				f.seq++
+				f.volumeMade[last] = f.seq
 			}
 			return Answer{Out: last + "\n"}
 		case "ls":

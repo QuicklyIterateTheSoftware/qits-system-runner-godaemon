@@ -110,6 +110,7 @@ type Launcher struct {
 	pulls       *pulls.Pulls
 	network     *Network
 	releaseWork *volumes.ReleaseWork
+	sessions    *projectSessions
 	userns      *slots.UserNamespaceProfile
 	deps        Deps
 	shrink      ShrinkCheck
@@ -413,10 +414,15 @@ func (l *Launcher) Replaces(entry protocol.LeaseEntry, seen containers.Seen) boo
 }
 
 // mountsOf is the mounts label of entry's container. qits-3510: the spec's
-// mount policy is in it too, only when it has one.
+// mount policy is in it too, only when it has one; so is the session volume of
+// its project (qits-4739).
 func (l *Launcher) mountsOf(entry protocol.LeaseEntry, policy *slots.Policy, workVolume string) string {
 	shape := volumes.Shape{Type: policy.Type, Preparer: policy.Preparer(), AgentVolumes: policy.AgentVolumes(),
 		WorkVolume: policy.WorkVolume}
+	if project := projectOf(policy, entry); project != "" {
+		// no error: Refusal checks the project before a container is made
+		shape.Sessions, _ = l.volumes.Sessions(project)
+	}
 	return l.volumes.MountsHash(shape, workVolume, entry.Spec.MountPolicy)
 }
 
@@ -654,6 +660,14 @@ func (l *Launcher) run(ctx context.Context, entry protocol.LeaseEntry, images pr
 	if policy.AgentVolumes() {
 		if missing := l.volumes.Missing(ctx, l.docker); missing != "" {
 			return l.unable(leaseID, missing, !there)
+		}
+	}
+	// Asked before an old container goes, for the same reason.
+	if projectOf(policy, entry) != "" {
+		if why, unsure := l.sessions.cannot(ctx); unsure {
+			return l.silent(leaseID, why, !there)
+		} else if why != "" {
+			return l.failed(leaseID, why)
 		}
 	}
 	driver := l.docker.Driver
@@ -1320,6 +1334,14 @@ func (l *Launcher) create(ctx context.Context, entry protocol.LeaseEntry, policy
 		}
 		views = append(views, more...)
 	}
+	// qits-4739: the session files of the lease's project over those all share
+	project, sessions := projectOf(policy, entry), ""
+	if project != "" {
+		if sessions, err = l.volumes.Sessions(project); err != nil {
+			return l.failed(leaseID, "the lease spec was refused: "+err.Error())
+		}
+		views = append(views, slots.SessionViews(sessions)...)
+	}
 	if notYet := l.awaitingImages(ctx, leaseID, entry.Spec.Image, build != nil); notYet != nil {
 		return *notYet
 	}
@@ -1366,8 +1388,18 @@ func (l *Launcher) create(ctx context.Context, entry protocol.LeaseEntry, policy
 			return l.unable(leaseID, "docker could not create the volume "+node+": "+names.Brief(made.Detail), true)
 		}
 	}
+	if project != "" {
+		if made := l.volumes.EnsureSessions(ctx, driver, project, deadline); !made.OK {
+			return l.unable(leaseID, "docker could not create the volume "+sessions+": "+names.Brief(made.Detail), true)
+		}
+	}
 	if policy.AgentVolumes() {
 		l.seedFirstRunKeys(ctx, leaseID, entry.Spec.Image, driver)
+	}
+	if project != "" {
+		if why := l.sessions.ensure(ctx, sessions, entry.Spec.Image, deadline); why != "" {
+			return l.unable(leaseID, why, true)
+		}
 	}
 	labels := map[string]string{
 		identity.OwnerLabel(): l.targetID,
@@ -1392,6 +1424,10 @@ func (l *Launcher) create(ctx context.Context, entry protocol.LeaseEntry, policy
 	notUp := l.launch(ctx, leaseID, run, name, labels, policy.Lifecycle(), views, nested, build != nil, driver, deadline)
 	settle()
 	if notUp != "" {
+		if project != "" {
+			// maybe an entry is gone: the next lease makes sure of them again
+			l.sessions.forget(sessions)
+		}
 		return l.unable(leaseID, notUp, true)
 	}
 	// qits-3983: created with the entry's memory, so docker holds it at that entry's generation

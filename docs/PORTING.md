@@ -186,7 +186,7 @@ resolvers, memory limit/generation); failures and pulls come from Outcomes.
 | When                          | The dispatcher calls                                                      |
 |-------------------------------|---------------------------------------------------------------------------|
 | session start (every connect) | `Leases.Running()` -> `Session.Taken` for each not held                    |
-| Hello                         | `Dispatcher.Capabilities` (docker info read once; `Facts.KVM()`; credential volume; `renewsSignIn` always, qits-4997); the session sets `pullsBeforeDrain` to SELF_UPDATE |
+| Hello                         | `Dispatcher.Capabilities` (docker info read once; `Facts.KVM()`; credential volume; `renewsSignIn` always, qits-4997; `projectSessions` unless docker is older than 26, qits-4739); the session sets `pullsBeforeDrain` to SELF_UPDATE |
 | Ack (blank prefixes read nil) | `Facts.Start` (once), `node/converge: Leases.OnAck`, `node/mirror`, `node/buildplane`, `SignIns.OnAck`, `SignIns.ScheduleProbe(0)`, `Edge.Start`, a forced inventory, the 15 s / 5 s ticks; `Kick()` all when an estate already came this session |
 | dropped carried leases        | `Leases.Running()` -> re-hold the dropped ones still running              |
 | `estate`                      | the lanes above                                                           |

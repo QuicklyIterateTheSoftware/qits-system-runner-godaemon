@@ -17,6 +17,7 @@ const (
 	deskImage   = registry + "project-agent:2026.1023.1"
 	relImage    = registry + "build-images/ci-slot:2026.1207.1"
 	releaseKey  = "rel-qrels-rr-1"
+	project     = "0b7c1f0e-3f54-4f0e-9a55-0d5c2f6c9e11"
 	step        = "./mvnw -B verify"
 	leaseName   = "qits-system-runner-lease-l1-1a2b3c4d"
 	leases      = "qits-system-runner-leases-1a2b3c4d"

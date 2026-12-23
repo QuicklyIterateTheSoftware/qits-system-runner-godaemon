@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"qits.wohlben.eu/qits-integrations-golib/docker"
 	"qits.wohlben.eu/qits-system-golib/protocol"
 
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/fakedocker"
@@ -58,6 +59,35 @@ func TestTheGitRoutingVolumeIsNotInTheMountsHash(t *testing.T) {
 	d := sha256.Sum256([]byte(strings.Join([]string{"w", v.Credential(), v.M2(), v.Pnpm()}, "\n")))
 	if got := v.MountsHash(Shape{Type: protocol.SlotWorkspace, AgentVolumes: true, WorkVolume: true}, "w", nil); got != hex.EncodeToString(d[:6]) {
 		t.Fatal(got)
+	}
+}
+
+func TestTheSessionVolumeIsInTheMountsHashOnlyWithAProjectAndIsNoWorkVolume(t *testing.T) {
+	v := New("1a2b3c4d-0000", settings.ExternalVolumes{})
+	const project = "0b7c1f0e-3f54-4f0e-9a55-0d5c2f6c9e11"
+	name, err := v.Sessions(project)
+	if err != nil || name != "qits-system-runner-sessions-"+project+"-1a2b3c4d" {
+		t.Fatal(name, err)
+	}
+	if long, err := v.Sessions(strings.Repeat("A", 64)); err != nil {
+		t.Fatal(err)
+	} else if _, err := docker.RequireVolumeName(long); err != nil || len(long) != 101 {
+		t.Fatal(len(long), err)
+	}
+	if _, err := v.Sessions("a/b"); err == nil {
+		t.Fatal("no name for it")
+	}
+	if v.IsWork(name) {
+		t.Fatal("never reported or purged as a work volume")
+	}
+	agent := Shape{Type: protocol.SlotWorkspace, AgentVolumes: true, WorkVolume: true}
+	if v.MountsHash(agent, "w", nil) != v.AgentMountsHash("w") {
+		t.Fatal("without a project the hash is what it was")
+	}
+	with := agent
+	with.Sessions = name
+	if v.MountsHash(with, "w", nil) == v.AgentMountsHash("w") {
+		t.Fatal("a lease that gains a project is recreated")
 	}
 }
 

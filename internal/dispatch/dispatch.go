@@ -137,6 +137,7 @@ type Dispatcher struct {
 	lastInventory []byte
 	engineID      *string
 	engineHost    *string
+	engineMajor   *int
 	ticking       bool
 	factsStarted  bool
 
@@ -231,6 +232,10 @@ func (d *Dispatcher) Capabilities(ctx context.Context, host session.HostFacts) p
 		CredentialVolume: &credential, Buildkit: true, ReleaseIsolation: true, KVM: d.a.Facts.KVM(),
 		// A signIn with renew signs in although claude is logged in (qits-4997).
 		RenewsSignIn: true,
+		// qits-4739: only an engine too old says no. One whose version is not
+		// known counts as able: the launch asks again, and never shows a
+		// project's lease the shared session files.
+		ProjectSessions: d.engineMajor == nil || *d.engineMajor >= runner.SubpathEngine,
 	}
 }
 
@@ -238,7 +243,7 @@ func (d *Dispatcher) readEngine(ctx context.Context) {
 	if d.env.Docker == nil {
 		return
 	}
-	r := d.env.Docker.Run(ctx, d.env.Docker.Argv.Info("{{.ID}}|{{.Name}}|{{.CgroupDriver}}"))
+	r := d.env.Docker.Run(ctx, d.env.Docker.Argv.Info("{{.ID}}|{{.Name}}|{{.CgroupDriver}}|{{.ServerVersion}}"))
 	if !r.OK() {
 		d.log.Warn("system-runner could not read the docker engine's id: " + r.Detail())
 		return
@@ -261,6 +266,7 @@ func (d *Dispatcher) readEngine(ctx context.Context) {
 	if name := field(1); name != "" {
 		d.engineHost = &name
 	}
+	d.engineMajor = runner.EngineMajor(field(3))
 }
 
 // OnSessionStart counts the running lease containers as held. The keep set is

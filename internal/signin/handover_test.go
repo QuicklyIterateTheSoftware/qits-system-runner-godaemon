@@ -386,6 +386,20 @@ func TestAStoppedContainerOnAHookedImageBlocksTooForItsAnchorCannotBeChecked(t *
 	}
 }
 
+// qits-4739: the helper that makes a project's session files ready mounts the
+// credential volume for a moment. It never holds the hand-over back.
+func TestTheSessionFilesHelperDoesNotHoldTheHandOverBack(t *testing.T) {
+	n := newNode(settings.ExternalVolumes{})
+	n.answerFor("ps", PsFormat, 0, "c0ffee000001 running qits-system-runner-session-files-r1-a1b2c3\n", "")
+	if why := n.handOver(&fakeDoor{}, time.Now()).Guard(context.Background()); why != "" {
+		t.Fatal(why)
+	}
+	n.answerFor("ps", PsFormat, 0, "c0ffee000001 running qits-system-runner-session-files-r2-a1b2c3\n", "")
+	if why := n.handOver(&fakeDoor{}, time.Now()).Guard(context.Background()); why == "" {
+		t.Fatal("another runner's is not known here")
+	}
+}
+
 func TestAListingDockerWouldNotGiveHoldsTheHandOverBack(t *testing.T) {
 	f := newHandOver(t)
 	f.fileHolds(realLogin)

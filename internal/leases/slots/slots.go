@@ -12,6 +12,7 @@
 //	image prefix       Ack.slotImages.workspace Ack.slotImages.desk   Ack.slotImages.release, a directory
 //	user               spec, never 0            spec, never 0         spec, never 0
 //	/claude-home       credential volume, rw    credential volume, rw never
+//	session files      the project's, rw        the project's, rw     never
 //	/workspace         work volume              work volume           work volume
 //	work volume        ws-<rowId>               desk-<deskId>         rel-<request>
 //	caches             m2, pnpm                 m2, pnpm              none
@@ -23,6 +24,11 @@
 //	cap-drop / nnp     no / no                  no / no               yes / yes
 //	--init             yes                      yes                   yes
 //	restart            no                       unless-stopped        no
+//
+// The session files (SessionFiles, sessions.go) are the paths below
+// /claude-home that a session writes. They come from the session volume of the
+// project the spec names (qits-4739). A spec without a project mounts none, and
+// its container sees the credential volume's own.
 //
 // PREPARER is RELEASE with the release work volume whole at /work, restart
 // unless-stopped and PreparerWrapper. IMAGE_BUILD is RELEASE's hardening plus
@@ -318,6 +324,15 @@ func (p *Policy) Refusal(entry protocol.LeaseEntry, images protocol.SlotImages) 
 		}
 		if names.WorkAlias(entry.WorkVolume) == "" {
 			return "mount policy " + mp + " needs a release work key, not " + ptrOr(entry.WorkVolume), true
+		}
+	}
+	if spec.Project != nil {
+		// never ignored: whoever names a project counts on its session files being kept apart
+		if !p.CredentialHome {
+			return "project " + *spec.Project + " is a WORKSPACE or DESK lease's alone, not a " + t + " lease's", true
+		}
+		if !names.ProjectID.MatchString(*spec.Project) {
+			return "a " + t + " lease's project must be " + names.ProjectIDPattern + ", not " + *spec.Project, true
 		}
 	}
 	return "", false

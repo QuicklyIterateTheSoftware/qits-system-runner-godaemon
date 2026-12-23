@@ -398,6 +398,11 @@ func (h *HandOver) Guard(ctx context.Context) string {
 		if len(parts) > 2 && strings.TrimSpace(parts[2]) != "" {
 			name = strings.TrimSpace(parts[2])
 		}
+		if h.names.IsSessionFiles(name) {
+			// the runner's own helper (qits-4739): it only makes empty mount
+			// points and is gone in a moment, so it needs no hook and no anchor
+			continue
+		}
 		switch {
 		case !h.hooked(ctx, id):
 			if state == stateRunning {

@@ -84,6 +84,21 @@ The image: see the header of `docker/Dockerfile`. Its build stage runs the
 Java image's two smoke probes (`QITS_SYSTEM_RUNNER_PRINT_VERSION=1` prints the
 stamped version; a bare start exits 2).
 
+## Session files per project
+
+Every WORKSPACE and DESK lease of a node mounts one credential volume at
+`/claude-home`: the sign-in, the settings and the plugins are shared. The
+session files are not, when the lease names its `project` (qits-4739). The
+runner then keeps a volume per project, `qits-system-runner-sessions-<project>-<id8>`,
+and mounts it over the paths in `internal/leases/slots/sessions.go`: transcripts,
+history, plans, telemetry, logs (the MCP logs below `.cache` too). A lease
+without a project sees the shared files, as before.
+
+- It needs docker 26 or newer. On an older one the lease fails and says so. It
+  never falls back to the shared files.
+- A short helper container makes the paths before the first lease of a project.
+- The volume outlives its leases and every purge. The decommission removes it.
+
 ## Contracts
 
 `pacts/` holds one consumer pact per qits service the runner calls over HTTP: qits-system

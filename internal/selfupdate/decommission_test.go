@@ -71,6 +71,20 @@ func TestTheHelperRemovesEveryRunnerContainerThenTheWorkloadsThenTheVolumeThenIt
 	equal(t, "runner r1 is decommissioned", said[len(said)-1])
 }
 
+// qits-4739: a project's session volume carries the owner label and the prefix, so it goes too.
+func TestTheHelperRemovesEveryProjectsSessionVolume(t *testing.T) {
+	f := newFakeDocker()
+	f.container(helperID, map[string]string{})
+	mine := []string{"qits-system-runner-sessions-0b7c1f0e-3f54-4f0e-9a55-0d5c2f6c9e11-r1", "qits-system-runner-sessions-other_P-r1"}
+	for _, v := range mine {
+		f.volume(v, map[string]string{"qits.system.runner": "r1", "qits.system.runner.project": "p"})
+	}
+	f.volume("qits-system-runner-sessions-p-r2", map[string]string{"qits.system.runner": "r2"})
+	code, said := finish(f, "", nil)
+	equal(t, 0, code, said)
+	equal(t, [][]string{{"volume", "rm", mine[0]}, {"volume", "rm", mine[1]}, {"rm", "-f", helperID}}, removals(f))
+}
+
 // Volumes by label=<labelRoot>=<id> and nothing else.
 func TestTheHelperRemovesTheRunnersLabelledVolumesAndNoOther(t *testing.T) {
 	f := newFakeDocker()
