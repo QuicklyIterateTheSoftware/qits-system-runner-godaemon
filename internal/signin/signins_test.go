@@ -856,3 +856,28 @@ func TestTheHandOverIsOffWithTheKillSwitchOrWithoutAnEgressURL(t *testing.T) {
 	}
 	l.any(t, "no qits-egress URL derives")
 }
+
+// qits-4834: a probe that got no answer is asked again in a minute, not five,
+// so qits-system, which holds the last answer only for a while, hears one soon.
+func TestAProbeWithNoAnswerComesBackInAMinute(t *testing.T) {
+	f := newArea(t, areaConfig{sync: true})
+	f.session.mu.Lock()
+	f.session.connected = true
+	f.session.mu.Unlock()
+	f.answerFor("run", KimiCheck, 0, "", "")
+	f.answerFor("run", "status", 125, "", "docker: error")
+	f.a.ScheduleProbe(0)
+	f.timers.pending(0)[0].f()
+	logins := f.session.logins()
+	if len(logins) != 1 || logins[0].Claude != protocol.LoginUnknown {
+		t.Fatal(logins)
+	}
+	if len(f.timers.pending(time.Minute)) != 1 || len(f.timers.pending(5*time.Minute)) != 0 {
+		t.Fatal("no answer: again in a minute")
+	}
+	f.answerFor("run", "status", 0, "{\"loggedIn\": true}\n", "")
+	f.timers.pending(time.Minute)[0].f()
+	if len(f.timers.pending(time.Hour)) != 1 {
+		t.Fatal("both PRESENT after it: again in an hour")
+	}
+}
