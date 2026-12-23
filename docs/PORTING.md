@@ -1,5 +1,12 @@
 # Porting the target runner's areas to Go
 
+> **The Java runner is being archived as of 2026-12-24** (qits-4294): every
+> node runs the Go runner. This brief is the porting record and is kept as it
+> was written. Its `file:line` references to `qits-system-runner-daemon`'s
+> sources point at the archived repository `archived_qits-system-runner-daemon`,
+> and those to `qits-runner-javalib` (the toolkit) at its archived copy; neither
+> is under `components/` any more once archived.
+
 This is the brief for the agents that port the remaining areas of
 `qits-system-runner-daemon` (Java) into this repository. The session, the
 settings and the dispatcher are done; each area is an interface with a stub.

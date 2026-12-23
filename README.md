@@ -10,6 +10,13 @@ image name during the staged rollout (`qits/qits-system-runner-go`; see
 and volume names, state volume and wire protocol, so an installed Java runner
 rolls over onto a Go tag like onto any other (work item qits-4294).
 
+**The Java runner is being archived as of 2026-12-24.** Every node runs this
+runner; `qits-system-runner-daemon` and its library `qits-runner-javalib`
+(qits-runner-protocol, qits-runner-toolkit) are archived. A Java class name or
+`file:line` reference to the Java sources here and in `docs/PORTING.md` points
+at the archived repository `archived_qits-system-runner-daemon` (the toolkit's
+at the archived qits-runner-javalib); the porting record is kept as it was.
+
 **Status.** The toolkit half (settings, registration, bearer, session, slot
 ledger, heartbeat, health) and the domain's frame dispatch are ported. Every
 area behind the dispatcher is an interface with a stub that reports
