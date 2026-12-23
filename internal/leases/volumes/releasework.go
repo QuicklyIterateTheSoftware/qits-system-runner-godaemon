@@ -13,7 +13,6 @@ import (
 	"qits.wohlben.eu/qits-system-golib/protocol"
 
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/identity"
-	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/containers"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/names"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/runner"
 )
@@ -21,10 +20,10 @@ import (
 // ReleaseWorkPurpose is the release work volume's purpose: qits-system-runner-release-work-<id8>.
 const ReleaseWorkPurpose = "release-work"
 
-// Root is where a helper mounts the release work volume.
+// Root is where the keeper mounts the release work volume.
 const Root = protocol.PreparerWorkDir
 
-// Mkdir is `sh -c Mkdir sh <key> [git]`: the request's directory, never
+// Mkdir is `sh -c Mkdir sh <key> [git]` in the keeper: the request's directory, never
 // through a symlink; with git (qits-3510) its git directory too.
 const Mkdir = "set -e\n" +
 	"chown 0:0 " + Root +
@@ -40,15 +39,18 @@ const Mkdir = "set -e\n" +
 	"  chmod 0777 \"$g\"\n" +
 	"fi\n"
 
-// Remove is `sh -c Remove sh <key>`: the request's directory, gone.
+// Remove is `sh -c Remove sh <key>` in the keeper: the request's directory, gone.
 const Remove = "rm -rf -- \"" + Root + "/$1\"\n"
 
 // ReleaseWork is the target's release work (qits-3601): where the standing
 // preparer reaches every request's checkout, while a request's own lease
 // reaches its own alone. One volume per target holds one directory per
 // request; a request's work volume is a local volume bound to its directory.
-// Made by short root helpers from the runner's own image (Helpers: a unique
-// name per call, removed in the background on a timeout, qits-4386).
+// The directories are made and removed by `docker exec` in the keeper, one
+// standing container from the runner's own image (keeper.go), and a bound
+// volume by `docker volume create` (qits-5028): no container starts or exits
+// for either. They were short root helpers, each an exit that cost a sync of
+// the upper filesystem on ZFS.
 //
 // Every request volume the estate holds is bound, also on a node whose first
 // preparer is yet to come (BindsHeld, qits-4724). One made for a lease alone
@@ -57,14 +59,23 @@ const Remove = "rm -rf -- \"" + Root + "/$1\"\n"
 //
 // Concurrency: the sets below sit behind one short mutex; ensure and remove of
 // one work key are serialised by a lock of that key's own, never one of the
-// node, so a slow helper of one request never holds another's.
+// node, so a slow exec of one request never holds another's. The keeper is
+// looked at and made behind a mutex of its own, held for no exec.
 type ReleaseWork struct {
 	targetID string
 	docker   *runner.Docker
 	volumes  *Volumes
 	ownImage func() string
-	helpers  *Helpers
 	log      *slog.Logger
+	now      func() time.Time
+	// KillDeadline bounds the background kill of an exec that timed out.
+	KillDeadline time.Duration
+	// killed, when set, is told each background kill's end (tests).
+	killed func(pattern string, r runner.DockerResult)
+
+	keeperMu    sync.Mutex
+	keeperImage string
+	keeperAt    time.Time
 
 	mu          sync.Mutex
 	active      bool
@@ -88,14 +99,15 @@ type keyLock struct {
 
 // NewReleaseWork is the release work of v's target; ownImage is the runner's
 // own image, "" while docker has not said it yet.
-func NewReleaseWork(d *runner.Docker, v *Volumes, ownImage func() string, helpers *Helpers, log *slog.Logger) *ReleaseWork {
+func NewReleaseWork(d *runner.Docker, v *Volumes, ownImage func() string, log *slog.Logger) *ReleaseWork {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
 	if ownImage == nil {
 		ownImage = func() string { return "" }
 	}
-	return &ReleaseWork{targetID: v.TargetID(), docker: d, volumes: v, ownImage: ownImage, helpers: helpers, log: log,
+	return &ReleaseWork{targetID: v.TargetID(), docker: d, volumes: v, ownImage: ownImage, log: log,
+		now: time.Now, KillDeadline: KillDeadline,
 		halfRemoved: map[string]bool{}, madeKeys: map[string]bool{}, plain: map[string]bool{}, keys: map[string]*keyLock{},
 		holds: map[string]uint64{}, purgeAt: map[string]uint64{}}
 }
@@ -338,11 +350,11 @@ func (w *ReleaseWork) Ensure(ctx context.Context, driver docker.ContainersDriver
 	if why := w.purgeOver(ctx, image, workKey, deadline); why != "" {
 		return why
 	}
-	if r := w.helpers.Run(ctx, w.MkdirSpec(image, workKey, false), deadline); !r.OK() {
+	if r := w.inKeeper(ctx, image, Mkdir, deadline, workKey); !r.OK() {
 		return "could not make the release work directory " + workKey + ": " + names.Brief(r.Detail())
 	}
-	if r := w.helpers.Run(ctx, w.BindSpec(image, name, mp+"/"+workKey, workKey), deadline); !r.OK() {
-		return "docker could not create the volume " + name + ": " + names.Brief(r.Detail())
+	if why := w.bind(ctx, name, mp+"/"+workKey, workKey, deadline); why != "" {
+		return why
 	}
 	w.held(workKey, true)
 	w.log.Info("system-runner made the work volume " + name + ", bound to " + w.Volume() + "/" + workKey)
@@ -350,13 +362,39 @@ func (w *ReleaseWork) Ensure(ctx context.Context, driver docker.ContainersDriver
 }
 
 // purgeOver is "" when nothing of an earlier purge of workKey is left
-// (qits-4383): no helper that still deletes in its directory, and no half of
-// a checkout. A helper is found by what it mounts and the key it was given,
-// whatever its name; never a container with the lease label.
+// (qits-4383): no rm of it at work in the keeper, no helper an older runner
+// left that still deletes in its directory, and no half of a checkout.
 func (w *ReleaseWork) purgeOver(ctx context.Context, image, workKey string, deadline time.Duration) string {
+	if why := w.helpersOver(ctx, workKey, deadline); why != "" {
+		return why
+	}
+	key, why := w.purgeInKeeper(ctx, workKey)
+	if why != "" {
+		return why
+	}
+	if key != "" {
+		w.set(w.halfRemoved, workKey, true)
+		return "the release work keeper " + w.Keeper() + " still purges the release work directory " + workKey
+	}
+	if w.has(w.halfRemoved, workKey) {
+		if r := w.inKeeper(ctx, image, Remove, deadline, workKey); !r.OK() {
+			return "could not finish the purge of the release work directory " + workKey + ": " + names.Brief(r.Detail())
+		}
+		w.set(w.halfRemoved, workKey, false)
+	}
+	return ""
+}
+
+// helpersOver is "" when no purge helper of workKey is at work: one a runner
+// from before qits-5028 ran as a container of its own, left on a node that
+// rolled over mid-purge. A helper is found by what it mounts and the key it
+// was given, whatever its name; never a container with the lease label, nor
+// the keeper. One that ended is removed, and what it purged counts as half
+// removed.
+func (w *ReleaseWork) helpersOver(ctx context.Context, workKey string, deadline time.Duration) string {
 	argv, err := w.docker.Argv.PsFiltered(true,
 		[]string{docker.LabelFilter(identity.OwnerLabel(), w.targetID), "volume=" + w.Volume()},
-		"{{.ID}}|{{.State}}|{{.Label \""+identity.WorkLabel()+"\"}}")
+		"{{.ID}}|{{.State}}|{{.Label \""+identity.WorkLabel()+"\"}}|{{.Label \""+identity.KeeperLabel()+"\"}}")
 	if err != nil {
 		return err.Error()
 	}
@@ -364,21 +402,20 @@ func (w *ReleaseWork) purgeOver(ctx context.Context, image, workKey string, dead
 	if !listed.OK() {
 		return "docker could not say whether " + workKey + " is still being purged: " + names.Brief(listed.Detail())
 	}
-	inspectDeadline := containers.InspectDeadline
-	if w.docker.Deadline > 0 && w.docker.Deadline < inspectDeadline {
-		inspectDeadline = w.docker.Deadline
-	}
 	for _, line := range strings.Split(listed.Stdout, "\n") {
 		fields := strings.Split(strings.TrimSpace(line), "|")
-		if len(fields) != 3 || strings.TrimSpace(fields[2]) != "" {
+		if len(fields) < 3 || strings.TrimSpace(fields[2]) != "" {
 			continue // a lease's own container
+		}
+		if len(fields) > 3 && strings.TrimSpace(fields[3]) != "" {
+			continue // the keeper, which purgeInKeeper looks into
 		}
 		id := fields[0]
 		ia, err := w.docker.Argv.InspectTypeContainerFormat(id, "{{json .Args}}")
 		if err != nil {
 			continue
 		}
-		args := w.docker.RunWithin(ctx, ia, inspectDeadline)
+		args := w.docker.RunWithin(ctx, ia, w.inspectDeadline())
 		if !args.OK() {
 			if !args.TimedOut && names.Absent(args.Detail()) {
 				continue
@@ -401,17 +438,26 @@ func (w *ReleaseWork) purgeOver(ctx context.Context, image, workKey string, dead
 			return "the helper that purged the release work directory " + workKey + " may still run: " + names.Brief(gone.Detail())
 		}
 	}
-	if w.has(w.halfRemoved, workKey) {
-		if r := w.helpers.Run(ctx, w.RemoveSpec(image, workKey), deadline); !r.OK() {
-			return "could not finish the purge of the release work directory " + workKey + ": " + names.Brief(r.Detail())
-		}
-		w.set(w.halfRemoved, workKey, false)
+	return ""
+}
+
+// bind makes the volume name bound to device, labelled as EnsureWork labels
+// one (qits-5028: docker volume create, it was a helper's mount). "" or why not.
+func (w *ReleaseWork) bind(ctx context.Context, name, device, workKey string, deadline time.Duration) string {
+	argv, err := BoundVolumeCreate(w.docker.Argv, name, device, []docker.KeyValue{
+		{Key: identity.OwnerLabel(), Value: w.targetID},
+		{Key: identity.DriverNamespace() + WorkKeyLabelSuffix, Value: workKey}})
+	if err != nil {
+		return "docker could not create the volume " + name + ": " + err.Error()
+	}
+	if r := w.docker.RunWithin(ctx, argv, deadline); !r.OK() {
+		return "docker could not create the volume " + name + ": " + names.Brief(r.Detail())
 	}
 	return ""
 }
 
 // EnsureGit makes the bound git volume of workKey (qits-3510): <key>/git made
-// by the directory helper every time, and the volume bound to it when it is
+// in the keeper every time, and the volume bound to it when it is
 // not there. One bound elsewhere is refused. Only after Ensure made the work
 // volume bound. "" when it is there, else why not.
 func (w *ReleaseWork) EnsureGit(ctx context.Context, driver docker.ContainersDriver, workKey string, deadline time.Duration) string {
@@ -434,7 +480,7 @@ func (w *ReleaseWork) EnsureGit(ctx context.Context, driver docker.ContainersDri
 	if why != "" {
 		return why
 	}
-	if r := w.helpers.Run(ctx, w.MkdirSpec(image, workKey, true), deadline); !r.OK() {
+	if r := w.inKeeper(ctx, image, Mkdir, deadline, workKey, names.ReleaseGit); !r.OK() {
 		return "could not make the git directory of " + workKey + ": " + names.Brief(r.Detail())
 	}
 	device := mp + "/" + workKey + "/" + names.ReleaseGit
@@ -448,8 +494,8 @@ func (w *ReleaseWork) EnsureGit(ctx context.Context, driver docker.ContainersDri
 		}
 		return "the volume " + name + " is not bound to " + device + ", so it is not mounted"
 	}
-	if r := w.helpers.Run(ctx, w.BindSpec(image, name, device, workKey), deadline); !r.OK() {
-		return "docker could not create the volume " + name + ": " + names.Brief(r.Detail())
+	if why := w.bind(ctx, name, device, workKey, deadline); why != "" {
+		return why
 	}
 	w.log.Info("system-runner made the git volume " + name + ", bound to " + w.Volume() + "/" + workKey + "/" + names.ReleaseGit)
 	return ""
@@ -475,8 +521,8 @@ func (w *ReleaseWork) device(ctx context.Context, name string) (string, bool, er
 
 // Remove removes the directory of workKey after its purge removed its
 // volume: first its bound git volume, then the directory. Never fails; a
-// failure is logged. A helper that does not answer in time is removed in the
-// background (qits-4386); what it left is finished by the next Ensure.
+// failure is logged. An rm that does not answer in time is killed in the
+// keeper in the background (qits-5028); what it left is finished by the next Ensure.
 //
 // A hold of the key since its purge began (Purging; else since this call)
 // wins (qits-4383): qits-system allows a new hold once it sees the volume
@@ -561,53 +607,11 @@ func (w *ReleaseWork) removeDirectory(ctx context.Context, workKey string, deadl
 		w.log.Warn("system-runner kept the release work directory " + workKey + ": no image of its own")
 		return
 	}
-	if r := w.helpers.Run(ctx, w.RemoveSpec(image, workKey), deadline); r.OK() {
+	if r := w.inKeeper(ctx, image, Remove, deadline, workKey); r.OK() {
 		w.set(w.halfRemoved, workKey, false)
 	} else {
 		w.log.Warn("system-runner could not remove the release work directory " + workKey + ": " + r.Detail())
 	}
-}
-
-// MkdirName is the directory helper's name base.
-func (w *ReleaseWork) MkdirName() string {
-	return identity.MustNodeName(w.targetID, ReleaseWorkPurpose+"-mkdir")
-}
-
-// RemoverName is the removal helper's name base for workKey.
-func (w *ReleaseWork) RemoverName(workKey string) string {
-	return identity.MustNodeName(w.targetID, ReleaseWorkPurpose+"-remove") + "-" + workKey
-}
-
-// BindName is the bind helper's name base.
-func (w *ReleaseWork) BindName() string {
-	return identity.MustNodeName(w.targetID, ReleaseWorkPurpose+"-bind")
-}
-
-// MkdirSpec is the helper that makes the directory (and its git directory when git).
-func (w *ReleaseWork) MkdirSpec(image, workKey string, git bool) docker.HostRunSpec {
-	args := []string{"-c", Mkdir, "sh", workKey}
-	if git {
-		args = append(args, names.ReleaseGit)
-	}
-	return w.helpers.Removed(image, w.helpers.Name(w.MkdirName())).
-		Volume(w.Volume() + ":" + Root).Entrypoint("/bin/sh").Args(args...).Build()
-}
-
-// RemoveSpec is the helper that removes the directory.
-func (w *ReleaseWork) RemoveSpec(image, workKey string) docker.HostRunSpec {
-	return w.helpers.Removed(image, w.helpers.Name(w.RemoverName(workKey))).
-		Volume(w.Volume()+":"+Root).Entrypoint("/bin/sh").Args("-c", Remove, "sh", workKey).Build()
-}
-
-// BindSpec is the helper whose one mount makes the bound work volume,
-// labelled as EnsureWork labels one.
-func (w *ReleaseWork) BindSpec(image, name, device, workKey string) docker.HostRunSpec {
-	mount := "type=volume,source=" + name +
-		",target=/v,volume-driver=local,volume-opt=type=none,volume-opt=o=bind," +
-		"volume-opt=device=" + device +
-		",volume-label=" + identity.OwnerLabel() + "=" + w.targetID +
-		",volume-label=" + identity.DriverNamespace() + WorkKeyLabelSuffix + "=" + workKey
-	return w.helpers.Removed(image, w.helpers.Name(w.BindName())).Mount(mount).Entrypoint("/bin/true").Build()
 }
 
 // argsJSON is how docker prints {{json .Args}}; tests use it.

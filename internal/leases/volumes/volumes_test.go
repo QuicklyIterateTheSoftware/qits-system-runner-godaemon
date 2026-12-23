@@ -155,6 +155,7 @@ const (
 	selfImage  = "registry.example/qits/qits-system-runner:2026.1209.1"
 	mountpoint = "/var/lib/docker/volumes/" + rootVol + "/_data"
 	deadline   = 2 * time.Second
+	keeper     = "qits-system-runner-release-work-keeper-r1"
 )
 
 type fixture struct {
@@ -162,23 +163,75 @@ type fixture struct {
 	d     *runner.Docker
 	w     *ReleaseWork
 	image string
+	at    time.Time
 	mu    sync.Mutex
 }
 
 func newFixture(t *testing.T) *fixture {
-	fx := &fixture{f: fakedocker.New(), image: selfImage}
+	fx := &fixture{f: fakedocker.New().Modelled(), image: selfImage, at: time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)}
 	fx.d = fx.f.Docker(deadline)
-	h := NewHelpers(target, fx.d, nil)
-	h.Suffix = func() string { return "abc123" }
 	fx.w = NewReleaseWork(fx.d, New(target, settings.ExternalVolumes{}), func() string {
 		fx.mu.Lock()
 		defer fx.mu.Unlock()
 		return fx.image
-	}, h, nil)
+	}, nil)
+	fx.w.now = func() time.Time { fx.mu.Lock(); defer fx.mu.Unlock(); return fx.at }
 	return fx
 }
 
 func (fx *fixture) setImage(i string) { fx.mu.Lock(); fx.image = i; fx.mu.Unlock() }
+
+func (fx *fixture) advance(d time.Duration) { fx.mu.Lock(); fx.at = fx.at.Add(d); fx.mu.Unlock() }
+
+// execs is every docker exec but the looks at the keeper's processes, without the binary.
+func (fx *fixture) execs() [][]string {
+	var out [][]string
+	for _, e := range fx.f.CallsOf("exec") {
+		if !slices.Equal(e[2:], PsLook) {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// looks is every look at the keeper's processes.
+func (fx *fixture) looks() [][]string {
+	return slices.DeleteFunc(fx.f.CallsOf("exec"), func(e []string) bool { return !slices.Equal(e[2:], PsLook) })
+}
+
+// helpers is every run of a short helper container: none since qits-5028.
+func (fx *fixture) helpers() [][]string {
+	var out [][]string
+	for _, r := range fx.runs() {
+		if len(r) > 1 && r[1] == "--rm" {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// keepers is every run -d of the keeper.
+func (fx *fixture) keepers() [][]string {
+	var out [][]string
+	for _, r := range fx.runs() {
+		if len(r) > 1 && r[1] == "-d" && slices.Contains(r, keeper) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// inKeeper is the exec of script with args in the keeper, as docker is asked it.
+func inKeeper(script string, args ...string) []string {
+	return append([]string{"exec", keeper, "/bin/sh", "-c", script, "sh"}, args...)
+}
+
+func (fx *fixture) noHelper(t *testing.T) {
+	t.Helper()
+	if h := fx.helpers(); len(h) != 0 {
+		t.Fatalf("no helper container starts (qits-5028): %v", h)
+	}
+}
 
 func (fx *fixture) absent(volume string) {
 	fx.f.AnswerFor("volume-inspect", volume, 1, "", "Error: No such volume: "+volume)
@@ -203,12 +256,15 @@ func rendered(t *testing.T, fx *fixture, argv []string, err error) []string {
 	return argv[1:]
 }
 
-func TestARequestVolumeIsBoundToItsDirectoryWhichAHelperMakesFirst(t *testing.T) {
+// qits-5028: Ensure starts no helper: the directory is made by an exec in the
+// keeper, the volume bound by docker volume create, labelled as before.
+func TestARequestVolumeIsBoundToItsDirectoryMadeInTheKeeperFirst(t *testing.T) {
 	fx := newFixture(t)
 	ctx := context.Background()
 	fx.absent(work)
 	fx.f.AnswerFor("volume-inspect", rootVol, 0, mountpoint+"\n", "")
 	eq(t, rootVol, fx.w.Volume())
+	eq(t, keeper, fx.w.Keeper())
 	if fx.w.Active() {
 		t.Fatal("active")
 	}
@@ -222,20 +278,24 @@ func TestARequestVolumeIsBoundToItsDirectoryWhichAHelperMakesFirst(t *testing.T)
 	if !fx.w.Made(key) {
 		t.Fatal("its directory is there now")
 	}
+	fx.noHelper(t)
 	eq(t, map[string]string{"qits.system.runner": target}, fx.f.Volumes()[rootVol])
-	runs := fx.runs()
-	eq(t, 2, len(runs))
-	made, err := fx.d.Argv.HostRun(fx.w.MkdirSpec(selfImage, key, false))
-	eq(t, rendered(t, fx, made, err), runs[0])
-	mkdir := runs[0]
-	eq(t, []string{"run", "--rm", "--name", "qits-system-runner-release-work-mkdir-r1-abc123", "--label", "qits.system.runner=r1",
-		"-v", rootVol + ":/work", "--entrypoint", "/bin/sh", selfImage, "-c", Mkdir, "sh", key}, mkdir)
-	bind := runs[1]
-	eq(t, "type=volume,source="+work+",target=/v,volume-driver=local,volume-opt=type=none,volume-opt=o=bind,"+
-		"volume-opt=device="+mountpoint+"/"+key+",volume-label=qits.system.runner=r1,volume-label=qits.system.runner.work-key="+key,
-		bind[slices.Index(bind, "--mount")+1])
-	eq(t, "/bin/true", bind[slices.Index(bind, "--entrypoint")+1])
-	eq(t, "qits-system-runner-release-work-bind-r1-abc123", bind[slices.Index(bind, "--name")+1])
+	eq(t, [][]string{{"run", "-d", "--name", keeper, "--label", "qits.system.runner=r1",
+		"--label", "qits.system.runner.keeper=release-work", "--network", "none", "--restart", "unless-stopped",
+		"-v", rootVol + ":/work", "--entrypoint", "/bin/sh", selfImage, "-c", Keep}}, fx.runs())
+	eq(t, [][]string{inKeeper(Mkdir, key)}, fx.execs())
+	var create []string
+	for _, c := range fx.f.CallsOf("volume") {
+		if c[1] == "create" && c[len(c)-1] == work {
+			create = c
+		}
+	}
+	eq(t, []string{"volume", "create", "--driver", "local", "--opt", "type=none", "--opt", "o=bind",
+		"--opt", "device=" + mountpoint + "/" + key, "--label", "qits.system.runner=r1",
+		"--label", "qits.system.runner.work-key=" + key, work}, create)
+	eq(t, map[string]string{"qits.system.runner": target, "qits.system.runner.work-key": key}, fx.f.Volumes()[work])
+	eq(t, map[string]string{"driver": "local", "type": "none", "o": "bind", "device": mountpoint + "/" + key},
+		fx.f.VolumeOptions(work))
 }
 
 func TestANodeWhereAPreparerRanBindsWhileItIsReplaced(t *testing.T) {
@@ -301,7 +361,7 @@ func TestAVolumeThatIsThereAlreadyIsKeptAsItIs(t *testing.T) {
 	if why := fx.w.Ensure(ctx, fx.d.Driver, key, deadline); why != "" {
 		t.Fatal(why)
 	}
-	if len(fx.runs()) != 0 || fx.w.Made(key) {
+	if len(fx.runs()) != 0 || len(fx.execs()) != 0 || fx.w.Made(key) {
 		t.Fatal("a plain volume has no directory")
 	}
 	n := len(fx.f.CallsOf("volume"))
@@ -316,7 +376,7 @@ func TestABoundVolumeThatIsThereAlreadyHasItsDirectory(t *testing.T) {
 	if why := fx.w.Ensure(ctx, fx.d.Driver, key, deadline); why != "" {
 		t.Fatal(why)
 	}
-	if len(fx.runs()) != 0 || !fx.w.Made(key) {
+	if len(fx.runs()) != 0 || len(fx.execs()) != 0 || !fx.w.Made(key) {
 		t.Fatal("made")
 	}
 	n := len(fx.f.CallsOf("volume"))
@@ -350,15 +410,29 @@ func TestEachStepThatFailsSaysWhy(t *testing.T) {
 		t.Fatal(why)
 	}
 	fx.f.AnswerFor("volume-inspect", rootVol, 0, mountpoint+"\n", "")
-	fx.f.Answer("run-rm", 1, "", "/work/"+key+" is a symlink")
+	fx.f.AnswerFor("inspect", keeper, 1, "", "Error response from daemon: database locked")
+	if why := fx.w.Ensure(ctx, fx.d.Driver, key, deadline); !strings.Contains(why, "whether the release work keeper") ||
+		!strings.Contains(why, "database locked") {
+		t.Fatal(why)
+	}
+	fx.f.Unanswer("inspect+" + keeper)
+	fx.f.Answer("run", 125, "", "docker: Error response from daemon: Conflict. The container name \"/"+keeper+"\" is already in use")
+	if why := fx.w.Ensure(ctx, fx.d.Driver, key, deadline); !strings.Contains(why, "could not start the release work keeper") ||
+		!runner.DockerUnsettled(why) {
+		t.Fatal(why)
+	}
+	fx.f.Unanswer("run")
+	fx.f.Answer("exec", 1, "", "/work/"+key+" is a symlink")
 	if why := fx.w.Ensure(ctx, fx.d.Driver, key, deadline); !strings.Contains(why, "is a symlink") {
 		t.Fatal(why)
 	}
-	fx.f.AnswerFor("run-rm", key, 0, "", "")
-	fx.f.AnswerFor("run-rm", selfImage, 1, "", "invalid mount config")
-	if why := fx.w.Ensure(ctx, fx.d.Driver, key, deadline); !strings.Contains(why, "invalid mount config") {
+	fx.f.Unanswer("exec")
+	fx.f.AnswerFor("volume-create", work, 1, "", "invalid mount config")
+	if why := fx.w.Ensure(ctx, fx.d.Driver, key, deadline); !strings.Contains(why, "invalid mount config") ||
+		!strings.Contains(why, "could not create the volume "+work) {
 		t.Fatal(why)
 	}
+	fx.noHelper(t)
 }
 
 func TestARootVolumeDockerCannotMakeFailsTheRequestVolume(t *testing.T) {
@@ -370,32 +444,31 @@ func TestARootVolumeDockerCannotMakeFailsTheRequestVolume(t *testing.T) {
 	}
 }
 
-func TestAPurgedRequestsDirectoryIsRemovedByAHelperWhenTheReleaseWorkVolumeExists(t *testing.T) {
+// qits-5028: the removal is an exec in the keeper, never a helper.
+func TestAPurgedRequestsDirectoryIsRemovedInTheKeeperWhenTheReleaseWorkVolumeExists(t *testing.T) {
 	fx := newFixture(t)
 	ctx := context.Background()
 	fx.absent(rootVol)
 	fx.w.RemoveDirectory(ctx, key, deadline)
-	if len(fx.runs()) != 0 {
+	if len(fx.runs()) != 0 || len(fx.execs()) != 0 {
 		t.Fatal("no release work volume: nothing to remove")
 	}
 	fx.f.AnswerFor("volume-inspect", rootVol, 0, rootVol+"\n", "")
 	fx.w.RemoveDirectory(ctx, key, deadline)
-	rm := fx.runs()[len(fx.runs())-1]
-	eq(t, []string{selfImage, "-c", Remove, "sh", key}, last(rm, 5))
-	if !slices.Contains(rm, rootVol+":/work") {
-		t.Fatal(rm)
-	}
-	eq(t, "qits-system-runner-release-work-remove-r1-"+key+"-abc123", rm[slices.Index(rm, "--name")+1])
-	before := len(fx.runs())
+	eq(t, [][]string{inKeeper(Remove, key)}, fx.execs())
+	eq(t, 1, len(fx.keepers()))
+	fx.noHelper(t)
+	before := len(fx.execs())
 	fx.w.RemoveDirectory(ctx, "Not_A_Key", deadline)
 	fx.setImage("")
 	fx.w.RemoveDirectory(ctx, key, deadline)
-	eq(t, before, len(fx.runs()))
+	eq(t, before, len(fx.execs()))
 	fx.setImage(selfImage)
-	fx.f.Answer("run-rm", 1, "", "busy")
+	fx.f.Answer("exec", 1, "", "busy")
 	fx.w.RemoveDirectory(ctx, key, deadline)
 	fx.f.AnswerFor("volume-inspect", rootVol, 1, "", "Cannot connect to the Docker daemon")
 	fx.w.RemoveDirectory(ctx, key, deadline)
+	eq(t, 1, len(fx.keepers()))
 }
 
 func TestAnyOtherAnswerThanNoSuchVolumeIsNoNodeWithoutAPreparer(t *testing.T) {
@@ -411,7 +484,7 @@ func TestAnyOtherAnswerThanNoSuchVolumeIsNoNodeWithoutAPreparer(t *testing.T) {
 	}
 }
 
-const listed = `{{.ID}}|{{.State}}|{{.Label "qits.system.runner.lease"}}`
+const listed = `{{.ID}}|{{.State}}|{{.Label "qits.system.runner.lease"}}|{{.Label "qits.system.runner.keeper"}}`
 
 func (fx *fixture) mounting(lines ...string) {
 	fx.f.AnswerFor("ps", listed, 0, strings.Join(lines, "\n")+"\n", "")
@@ -426,79 +499,114 @@ func (fx *fixture) requestVolumeAbsent() {
 	fx.absent(work)
 }
 
+// qits-4383 with the keeper (qits-5028): an rm that timed out is killed in the
+// keeper; while it still runs there, the directory is not made beside it; then
+// what it left goes first.
 func TestADirectoryIsNotMadeAgainWhileItsPurgeRunsAndThenFromNothing(t *testing.T) {
 	fx := newFixture(t)
 	ctx := context.Background()
 	fx.f.AnswerFor("volume-inspect", rootVol, 0, rootVol+"\n", "")
-	fx.f.AnswerFor("run-rm", key, 0, "", "")
-	fx.f.Hang("run-rm+"+key, time.Second)
+	killed := make(chan string, 1)
+	fx.w.killed = func(pattern string, _ runner.DockerResult) { killed <- pattern }
+	fx.f.Hang("exec+"+key, time.Second)
 	fx.w.RemoveDirectory(ctx, key, 30*time.Millisecond)
-	fx.f.Hang("run-rm+"+key, 0)
-	waitFor(t, func() bool { return len(fx.f.CallsOf("rm")) == 1 })
-	eq(t, []string{"rm", "-f", "qits-system-runner-release-work-remove-r1-" + key + "-abc123"}, fx.f.CallsOf("rm")[0])
+	fx.f.Hang("exec+"+key, 0)
+	select {
+	case p := <-killed:
+		eq(t, KillPattern(Remove, key), p)
+	case <-time.After(2 * time.Second):
+		t.Fatal("never killed")
+	}
+	execs := fx.execs()
+	eq(t, []string{"exec", keeper, "pkill", "-KILL", "-f", "--", KillPattern(Remove, key)}, execs[len(execs)-1])
+	if len(fx.f.CallsOf("rm")) != 0 {
+		t.Fatal("the keeper stays")
+	}
 	fx.requestVolumeAbsent()
-	runs := len(fx.runs())
-
-	fx.mounting("p1|running|")
-	fx.args("p1", Remove, key)
+	fx.f.Processes(keeper, "/bin/sh -c "+Keep, "sleep 3600", `/bin/sh -c rm -rf -- "/work/$1"? sh `+key)
+	n := len(fx.execs())
 	why := fx.w.Ensure(ctx, fx.d.Driver, key, deadline)
 	if !strings.Contains(why, "still purges") || !runner.DockerUnsettled(why) {
 		t.Fatal(why)
 	}
-	if fx.w.Made(key) || len(fx.runs()) != runs {
+	if fx.w.Made(key) || len(fx.execs()) != n {
 		t.Fatal("nothing is made beside it")
 	}
-	if len(fx.f.CallsOf("rm")) != 1 {
-		t.Fatal("and it is not cut off")
+	looks := fx.looks()
+	eq(t, []string{"exec", keeper, "ps", "-o", "pid,args"}, looks[len(looks)-1]) // the image's ps, never docker top
+	for _, c := range fx.f.Calls() {
+		if c[0] == "top" {
+			t.Fatal(c)
+		}
 	}
-	fx.mounting()
+	fx.f.Processes(keeper, "/bin/sh -c "+Keep, `/bin/sh -c rm -rf -- "/work/$1"  sh `+key) // its newline as a space
+	if why := fx.w.Ensure(ctx, fx.d.Driver, key, deadline); !strings.Contains(why, "still purges") {
+		t.Fatal(why)
+	}
+	fx.f.Processes(keeper, "/bin/sh -c "+Keep, "rm -rf -- /work/"+key) // the shell became its rm
+	if why := fx.w.Ensure(ctx, fx.d.Driver, key, deadline); !strings.Contains(why, "still purges") {
+		t.Fatal(why)
+	}
+	fx.f.Processes(keeper, "/bin/sh -c "+Keep, "rm -rf -- /work/rel-other-rr-2") // another request's
 	if why := fx.w.Ensure(ctx, fx.d.Driver, key, deadline); why != "" {
 		t.Fatal(why)
 	}
-	made := fx.runs()[runs:]
-	if !slices.Contains(made[0], Remove) || !slices.Contains(made[1], Mkdir) {
-		t.Fatalf("what is left goes first: %v", made)
-	}
+	eq(t, [][]string{inKeeper(Remove, key), inKeeper(Mkdir, key)}, fx.execs()[n:])
+	eq(t, 1, len(fx.keepers()))
+	fx.noHelper(t)
 }
 
+// A helper an older runner left (before qits-5028) is still found by what it
+// mounts and its args: a running one holds the directory back, an exited one
+// is removed and what it purged is finished in the keeper.
 func TestAPurgeThatWasCutOffIsFinishedFirst(t *testing.T) {
 	fx := newFixture(t)
 	ctx := context.Background()
 	fx.requestVolumeAbsent()
-	fx.mounting("p1|exited|")
+	fx.mounting("p1|running||")
 	fx.args("p1", Remove, key)
+	if why := fx.w.Ensure(ctx, fx.d.Driver, key, deadline); !strings.Contains(why, "the helper p1 still purges") ||
+		!runner.DockerUnsettled(why) {
+		t.Fatal(why)
+	}
+	fx.mounting("p1|exited||")
 	fx.f.AnswerFor("rm", "p1", 1, "", "removal of container p1 is already in progress")
 	if why := fx.w.Ensure(ctx, fx.d.Driver, key, deadline); !runner.DockerUnsettled(why) {
 		t.Fatal(why)
 	}
-	if len(fx.runs()) != 0 {
+	if len(fx.runs()) != 0 || len(fx.execs()) != 0 {
 		t.Fatal("nothing run")
 	}
 	fx.f.AnswerFor("rm", "p1", 0, "", "")
 	if why := fx.w.Ensure(ctx, fx.d.Driver, key, deadline); why != "" {
 		t.Fatal(why)
 	}
-	if !slices.Contains(fx.runs()[0], Remove) || !slices.Contains(fx.runs()[1], Mkdir) {
-		t.Fatal(fx.runs())
-	}
+	eq(t, [][]string{inKeeper(Remove, key), inKeeper(Mkdir, key)}, fx.execs())
+	fx.noHelper(t)
 }
 
 func TestALeasesContainerOrAnotherRequestsHelperIsNeverTouched(t *testing.T) {
 	fx := newFixture(t)
 	fx.requestVolumeAbsent()
-	fx.mounting("lease1|exited|8273c743", "p2|exited|", "m1|running|")
+	fx.mounting("lease1|exited|8273c743", "p2|exited|", "m1|running|", "k1|running||release-work")
 	fx.args("lease1", Remove, key)
 	fx.args("p2", Remove, "rel-other-rr-2")
 	fx.args("m1", Mkdir, key)
+	fx.args("k1", Remove, key) // never asked: the keeper is looked into, not at
 	if why := fx.w.Ensure(context.Background(), fx.d.Driver, key, deadline); why != "" {
 		t.Fatal(why)
 	}
 	if len(fx.f.CallsOf("rm")) != 0 {
 		t.Fatal(fx.f.Calls())
 	}
-	for _, r := range fx.runs() {
-		if slices.Contains(r, Remove) {
-			t.Fatal(r)
+	for _, c := range fx.f.CallsOf("inspect") {
+		if slices.Contains(c, "k1") {
+			t.Fatal(c)
+		}
+	}
+	for _, e := range fx.execs() {
+		if slices.Contains(e, Remove) {
+			t.Fatal(e)
 		}
 	}
 	ps := fx.f.CallsOf("ps")
@@ -517,31 +625,35 @@ func (fx *fixture) made(t *testing.T) {
 	}
 }
 
-func TestARequestsGitVolumeIsBoundToItsGitDirectoryWhichTheHelperMakesFirstEveryTime(t *testing.T) {
+// qits-5028: EnsureGit starts no helper either.
+func TestARequestsGitVolumeIsBoundToItsGitDirectoryWhichTheKeeperMakesFirstEveryTime(t *testing.T) {
 	fx := newFixture(t)
 	ctx := context.Background()
 	fx.made(t)
-	eq(t, []string{"sh", key}, last(fx.runs()[0], 2))
-	before := len(fx.runs())
+	eq(t, [][]string{inKeeper(Mkdir, key)}, fx.execs())
+	before := len(fx.execs())
 	fx.absent(gitVol)
 	if why := fx.w.EnsureGit(ctx, fx.d.Driver, key, deadline); why != "" {
 		t.Fatal(why)
 	}
-	runs := fx.runs()[before:]
-	eq(t, 2, len(runs))
-	want, err := fx.d.Argv.HostRun(fx.w.MkdirSpec(selfImage, key, true))
-	eq(t, rendered(t, fx, want, err), runs[0])
-	eq(t, []string{selfImage, "-c", Mkdir, "sh", key, "git"}, last(runs[0], 6))
-	bind := runs[1]
-	eq(t, "type=volume,source="+gitVol+",target=/v,volume-driver=local,volume-opt=type=none,volume-opt=o=bind,"+
-		"volume-opt=device="+mountpoint+"/"+key+"/git,volume-label=qits.system.runner=r1,volume-label=qits.system.runner.work-key="+key,
-		bind[slices.Index(bind, "--mount")+1])
+	eq(t, [][]string{inKeeper(Mkdir, key, "git")}, fx.execs()[before:])
+	var create []string
+	for _, c := range fx.f.CallsOf("volume") {
+		if c[1] == "create" && c[len(c)-1] == gitVol {
+			create = c
+		}
+	}
+	eq(t, []string{"volume", "create", "--driver", "local", "--opt", "type=none", "--opt", "o=bind",
+		"--opt", "device=" + mountpoint + "/" + key + "/git", "--label", "qits.system.runner=r1",
+		"--label", "qits.system.runner.work-key=" + key, gitVol}, create)
 	fx.f.AnswerFor("volume-inspect", gitVol, 0, gitVol+"|"+mountpoint+"/"+key+"/git\n", "")
-	again := len(fx.runs())
+	again := len(fx.execs())
 	if why := fx.w.EnsureGit(ctx, fx.d.Driver, key, deadline); why != "" {
 		t.Fatal(why)
 	}
-	eq(t, again+1, len(fx.runs()))
+	eq(t, again+1, len(fx.execs()))
+	eq(t, 1, len(fx.keepers()))
+	fx.noHelper(t)
 }
 
 func TestAGitVolumeIsRefusedUnboundElsewhereOrWithoutItsDirectory(t *testing.T) {
@@ -555,13 +667,13 @@ func TestAGitVolumeIsRefusedUnboundElsewhereOrWithoutItsDirectory(t *testing.T) 
 	if why := fx.w.EnsureGit(ctx, fx.d.Driver, key, deadline); !strings.Contains(why, "is not bound to") {
 		t.Fatal(why)
 	}
-	fx.f.AnswerFor("run-rm", "git", 1, "", "/work/"+key+"/git is a symlink")
+	fx.f.AnswerFor("exec", "git", 1, "", "/work/"+key+"/git is a symlink")
 	if why := fx.w.EnsureGit(ctx, fx.d.Driver, key, deadline); !strings.Contains(why, "git is a symlink") {
 		t.Fatal(why)
 	}
-	fx.f.AnswerFor("run-rm", "git", 0, "", "")
+	fx.f.Unanswer("exec+git")
 	fx.absent(gitVol)
-	fx.f.AnswerFor("run-rm", selfImage, 1, "", "invalid mount config")
+	fx.f.AnswerFor("volume-create", gitVol, 1, "", "invalid mount config")
 	if why := fx.w.EnsureGit(ctx, fx.d.Driver, key, deadline); !strings.Contains(why, "invalid mount config") {
 		t.Fatal(why)
 	}
@@ -617,21 +729,22 @@ func TestAPurgeRemovesTheGitVolumeBeforeTheDirectory(t *testing.T) {
 	if _, ok := fx.f.Volumes()[gitVol]; ok {
 		t.Fatal("the git volume is gone")
 	}
-	rm, helper := -1, -1
+	rm, removal := -1, -1
 	for i, c := range fx.f.Calls() {
 		if len(c) > 2 && c[0] == "volume" && c[1] == "rm" && slices.Contains(c, gitVol) {
 			rm = i
 		}
-		if c[0] == "run" && slices.Contains(c, Remove) {
-			helper = i
+		if slices.Equal(c, inKeeper(Remove, key)) {
+			removal = i
 		}
 	}
-	if rm < 0 || helper <= rm {
+	if rm < 0 || removal <= rm {
 		t.Fatal(fx.f.Calls())
 	}
-	before := len(fx.runs())
+	before := len(fx.execs())
 	fx.w.Remove(ctx, fx.d.Driver, key, deadline)
-	eq(t, before+1, len(fx.runs()))
+	eq(t, before+1, len(fx.execs()))
+	fx.noHelper(t)
 }
 
 // ---- qits-4386 part 4: helpers ----

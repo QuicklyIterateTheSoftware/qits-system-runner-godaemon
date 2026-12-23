@@ -157,7 +157,7 @@ func TestRvAPurgeNeverRemovesTheDirectoryOfANewHold(t *testing.T) {
 	}
 	close(heldAgain)
 	<-done
-	made, gone := fx.index("run", "mkdir -p"), fx.index("run", "rm -rf")
+	made, gone := fx.index("exec", "mkdir -p"), fx.index("exec", "rm -rf")
 	if gone > made && made >= 0 {
 		t.Fatalf("call %d made the new hold's directory, call %d removed it", made, gone)
 	}
@@ -172,11 +172,12 @@ func TestRvAVolumeDockerRemovedLateIsMadeAgain(t *testing.T) {
 	_ = fx.d.HoldWorkVolumes(ctx, held(rr))
 	eq(t, true, fx.d.releaseWork.Made(rr))
 	// Purger.Purge: the rm timed out (neither OK nor Absent -> continue), so the release work is told nothing; docker did it later
+	fx.fake.DropVolume(work(rr))
 	fx.fake.Reset()
 	_ = fx.d.HoldWorkVolumes(ctx, held(rr))
 	fx.node.image(releaseImage)
 	fx.converge(release(l2, h1))
-	if len(fx.runsOf(lease(l2))) == 1 && fx.index("run", "volume-opt=device=") < 0 {
+	if len(fx.runsOf(lease(l2))) == 1 && fx.index("volume create", "device=") < 0 {
 		t.Fatal("the step's container was created although its bound volume is gone: docker makes a plain one")
 	}
 }
@@ -203,7 +204,7 @@ func TestRvAHeldRequestVolumeIsBoundWhenItsLeaseIsQuicker(t *testing.T) {
 	fx.converge(e.Leases[0])
 	_ = fx.d.HoldWorkVolumes(ctx, e)
 	for _, c := range fx.fake.Calls() {
-		if len(c) > 2 && c[0] == "volume" && c[1] == "create" && slices.Contains(c, work(rr)) {
+		if len(c) > 2 && c[0] == "volume" && c[1] == "create" && slices.Contains(c, work(rr)) && !slices.Contains(c, "o=bind") {
 			t.Fatalf("made plain: %v", c)
 		}
 	}

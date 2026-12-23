@@ -73,6 +73,11 @@ func ProcessLabel() string { return LabelRoot + ".process" }
 // VersionLabel is qits.system.runner.version: which version a runner container runs.
 func VersionLabel() string { return LabelRoot + ".version" }
 
+// KeeperLabel is qits.system.runner.keeper: on a standing container of the
+// runner's own that belongs to no lease, its value what it keeps (qits-5028).
+// The leftover sweep never takes one for a stuck helper.
+func KeeperLabel() string { return LabelRoot + ".keeper" }
+
 // DecommissionLabel marks the decommission helper.
 func DecommissionLabel() string { return LabelRoot + ".decommission" }
 

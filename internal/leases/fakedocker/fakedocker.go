@@ -17,7 +17,14 @@
 //     run makes a container (a taken name is exit 125), an attached run --rm
 //     leaves none, rm removes, ps lists by exact label=k=v or label=k filters
 //     (any other filter matches nothing), volume create/ls/rm the same for
-//     volumes. Every other verb answers exit 0 and silence.
+//     volumes, volume create keeping its --driver and --opt too. A run -d
+//     container is running, an attached one exited (SetState changes it);
+//     inspect renders its format over the container (.State.Status,
+//     .Config.Image, .Config.Labels, .Args, .Name; json), exec into one that
+//     does not run is docker's refusal, and exec of `ps -o pid,args` lists
+//     the processes Processes gave it. Inspect and exec of a container the fake does not hold
+//     answer exit 0 and silence, unless Modelled made them docker's "no such"
+//     (qits-5028). Every other verb answers exit 0 and silence.
 //
 // Answers can also be a function (Func), for a test that needs to see the
 // argv or change the answer per call.
@@ -25,11 +32,13 @@ package fakedocker
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
 	"regexp"
 	"sort"
 	"strings"
 	"sync"
+	"text/template"
 	"time"
 
 	"qits.wohlben.eu/qits-integrations-golib/docker"
@@ -59,7 +68,12 @@ type Fake struct {
 	calls      [][]string
 	containers map[string]map[string]string
 	images     map[string]string
+	states     map[string]string
+	args       map[string][]string
+	procs      map[string][]string
 	volumes    map[string]map[string]string
+	volumeOpts map[string]map[string]string
+	modelled   bool
 	seq        int
 	// Started, when set, is called at the start of every call (after it is recorded).
 	started func(argv []string)
@@ -72,8 +86,66 @@ func New() *Fake {
 		hangs:      map[string]hang{},
 		containers: map[string]map[string]string{},
 		images:     map[string]string{},
+		states:     map[string]string{},
+		args:       map[string][]string{},
+		procs:      map[string][]string{},
 		volumes:    map[string]map[string]string{},
+		volumeOpts: map[string]map[string]string{},
 	}
+}
+
+// Modelled makes inspect and exec of a container the fake does not hold
+// answer as docker does, "No such container", instead of exit 0 and silence.
+func (f *Fake) Modelled() *Fake {
+	f.mu.Lock()
+	f.modelled = true
+	f.mu.Unlock()
+	return f
+}
+
+// Holds reports whether the fake holds the container name.
+func (f *Fake) Holds(name string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	_, ok := f.containers[name]
+	return ok
+}
+
+// SetState makes a container the fake holds running, exited, ...
+func (f *Fake) SetState(name, state string) *Fake {
+	f.mu.Lock()
+	f.states[name] = state
+	f.mu.Unlock()
+	return f
+}
+
+// State is a container's state, "" when the fake does not hold it.
+func (f *Fake) State(name string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.states[name]
+}
+
+// Image is the image a container was run from.
+func (f *Fake) Image(name string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.images[name]
+}
+
+// Processes is what `exec <container> ps -o pid,args` lists: each the args of one process.
+func (f *Fake) Processes(name string, args ...string) *Fake {
+	f.mu.Lock()
+	f.procs[name] = append([]string(nil), args...)
+	f.mu.Unlock()
+	return f
+}
+
+// VolumeOptions is the --driver (as "driver") and every --opt a volume was created with.
+func (f *Fake) VolumeOptions(name string) map[string]string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return copyMap(f.volumeOpts[name])
 }
 
 // Docker is a runner docker over this fake, with deadline as its default,
@@ -167,10 +239,29 @@ func (f *Fake) Container(name string, labels map[string]string) *Fake {
 	return f
 }
 
+// Running seeds a running container of image with labels.
+func (f *Fake) Running(name, image string, labels map[string]string) *Fake {
+	f.mu.Lock()
+	f.containers[name] = copyMap(labels)
+	f.images[name] = image
+	f.states[name] = "running"
+	f.mu.Unlock()
+	return f
+}
+
 // Volume seeds a volume with labels.
 func (f *Fake) Volume(name string, labels map[string]string) *Fake {
 	f.mu.Lock()
 	f.volumes[name] = copyMap(labels)
+	f.mu.Unlock()
+	return f
+}
+
+// DropVolume removes a volume as docker does behind the runner's back.
+func (f *Fake) DropVolume(name string) *Fake {
+	f.mu.Lock()
+	delete(f.volumes, name)
+	delete(f.volumeOpts, name)
 	f.mu.Unlock()
 	return f
 }
@@ -382,8 +473,21 @@ func (f *Fake) model(args []string) Answer {
 			return Answer{Code: 125, Err: "docker: Error response from daemon: Conflict. The container name \"/" + name + "\" is already in use.\n"}
 		}
 		f.containers[name] = labelsOf(args[1:])
-		f.images[name] = last
+		image, rest := imageOf(args[1:])
+		f.images[name] = image
+		f.args[name] = rest
+		f.states[name] = "exited"
+		if len(args) > 1 && args[1] == "-d" {
+			f.states[name] = "running"
+		}
 		return Answer{Out: name + "\n"}
+	case "inspect":
+		return f.inspect(args[1:])
+	case "exec":
+		if len(args) < 2 {
+			return Answer{}
+		}
+		return f.exec(args[1], args[2:])
 	case "ps":
 		return Answer{Out: lines(list(f.containers, args[1:]))}
 	case "rm":
@@ -395,6 +499,9 @@ func (f *Fake) model(args []string) Answer {
 			if _, ok := f.containers[a]; ok {
 				delete(f.containers, a)
 				delete(f.images, a)
+				delete(f.states, a)
+				delete(f.args, a)
+				delete(f.procs, a)
 			} else {
 				errs += "Error response from daemon: No such container: " + a + "\n"
 				code = 1
@@ -409,6 +516,7 @@ func (f *Fake) model(args []string) Answer {
 		case "create":
 			if _, ok := f.volumes[last]; !ok {
 				f.volumes[last] = labelsOf(args[2:])
+				f.volumeOpts[last] = optionsOf(args[2:])
 			}
 			return Answer{Out: last + "\n"}
 		case "ls":
@@ -430,6 +538,115 @@ func (f *Fake) model(args []string) Answer {
 		}
 	}
 	return Answer{}
+}
+
+// noSuch is docker's answer for a container it does not have, when Modelled.
+func (f *Fake) noSuch(ref string) (Answer, bool) {
+	if _, ok := f.containers[ref]; ok {
+		return Answer{}, false
+	}
+	if !f.modelled {
+		return Answer{}, true
+	}
+	return Answer{Code: 1, Err: "Error response from daemon: No such container: " + ref + "\n"}, true
+}
+
+// inspect is [--type container] [--format F] <ref>, F rendered over the container.
+func (f *Fake) inspect(args []string) Answer {
+	format := ""
+	for i := 0; i < len(args)-1; i++ {
+		if args[i] == "--format" || args[i] == "-f" {
+			format = args[i+1]
+			i++
+		}
+	}
+	ref := args[len(args)-1]
+	if a, done := f.noSuch(ref); done {
+		if a.Code != 0 {
+			a.Err = "Error: No such object: " + ref + "\n"
+		}
+		return a
+	}
+	if format == "" {
+		return Answer{}
+	}
+	t, err := template.New("").Funcs(template.FuncMap{"json": func(v any) (string, error) {
+		b, err := json.Marshal(v)
+		return string(b), err
+	}}).Parse(format)
+	if err != nil {
+		return Answer{Code: 1, Err: "template parsing error: " + err.Error() + "\n"}
+	}
+	args0 := f.args[ref]
+	if args0 == nil {
+		args0 = []string{}
+	}
+	data := map[string]any{
+		"Name":   "/" + ref,
+		"Args":   args0,
+		"State":  map[string]any{"Status": f.states[ref]},
+		"Config": map[string]any{"Image": f.images[ref], "Labels": copyMap(f.containers[ref])},
+	}
+	var out strings.Builder
+	if err := t.Execute(&out, data); err != nil {
+		return Answer{Code: 1, Err: "template: " + err.Error() + "\n"}
+	}
+	return Answer{Out: out.String() + "\n"}
+}
+
+// exec runs nothing: docker's refusal for a container that does not run,
+// busybox ps's table of the processes Processes gave it for `ps -o pid,args`,
+// else silence.
+func (f *Fake) exec(ref string, command []string) Answer {
+	if a, done := f.noSuch(ref); done {
+		return a
+	}
+	if s := f.states[ref]; s != "" && s != "running" {
+		return Answer{Code: 1, Err: "Error response from daemon: container " + ref + " is not running\n"}
+	}
+	if len(command) != 3 || command[0] != "ps" || command[1] != "-o" || command[2] != "pid,args" {
+		return Answer{}
+	}
+	out := "PID   COMMAND\n"
+	for i, p := range f.procs[ref] {
+		out += itoa(4000+i) + "  " + p + "\n"
+	}
+	return Answer{Out: out}
+}
+
+// imageOf is a run's image and the arguments after it: the first word that
+// is no option and no option's value.
+func imageOf(args []string) (string, []string) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "-d" || a == "--rm" || a == "-i" || a == "-t" || a == "-it" || a == "--init" ||
+			a == "--privileged" || a == "--read-only":
+		case strings.HasPrefix(a, "-") && strings.Contains(a, "="):
+		case strings.HasPrefix(a, "-"):
+			i++
+		default:
+			return a, append([]string(nil), args[i+1:]...)
+		}
+	}
+	return "", nil
+}
+
+// optionsOf is a volume create's --driver (as "driver") and its --opt k=v.
+func optionsOf(args []string) map[string]string {
+	out := map[string]string{}
+	for i := 0; i+1 < len(args); i++ {
+		switch args[i] {
+		case "--driver", "-d":
+			out["driver"] = args[i+1]
+			i++
+		case "--opt", "-o":
+			k, v, _ := strings.Cut(args[i+1], "=")
+			out[k] = v
+			i++
+		}
+	}
+	return out
 }
 
 func labelsOf(args []string) map[string]string {

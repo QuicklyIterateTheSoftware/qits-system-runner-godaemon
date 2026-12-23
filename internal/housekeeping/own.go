@@ -239,7 +239,9 @@ func (l *leftovers) wait() {
 }
 
 // sweep is one look: `docker ps -a --filter label=qits.system.runner=<id>
-// --format {{.ID}}|{{index .Labels "qits.system.runner.lease"}}`.
+// --format {{.ID}}|{{.Label "qits.system.runner.lease"}}|{{.Label "qits.system.runner.keeper"}}`.
+// A standing container of the runner's (the keeper label, qits-5028) belongs
+// to no lease and is no leftover: it is never removed here.
 func (l *leftovers) sweep(ctx context.Context, listed []runner.LeaseID) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -247,7 +249,7 @@ func (l *leftovers) sweep(ctx context.Context, listed []runner.LeaseID) {
 		}
 	}()
 	argv, err := l.docker.Argv.PsFiltered(true, []string{l.own.ownerFilter()},
-		`{{.ID}}|{{.Label "`+identity.WorkLabel()+`"}}`)
+		`{{.ID}}|{{.Label "`+identity.WorkLabel()+`"}}|{{.Label "`+identity.KeeperLabel()+`"}}`)
 	if err != nil {
 		return
 	}
@@ -263,9 +265,15 @@ func (l *leftovers) sweep(ctx context.Context, listed []runner.LeaseID) {
 	unlisted := map[runner.LeaseID]bool{}
 	var outside []string
 	for _, line := range lines(seen.Stdout) {
-		id, lease, _ := strings.Cut(line, "|")
-		id, lease = strings.TrimSpace(id), strings.TrimSpace(lease)
-		if id == "" {
+		fields := strings.Split(line, "|")
+		id, lease, keeper := strings.TrimSpace(fields[0]), "", ""
+		if len(fields) > 1 {
+			lease = strings.TrimSpace(fields[1])
+		}
+		if len(fields) > 2 {
+			keeper = strings.TrimSpace(fields[2])
+		}
+		if id == "" || (keeper != "" && keeper != "<no value>") {
 			continue
 		}
 		if lease == "" || lease == "<no value>" {

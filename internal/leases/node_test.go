@@ -160,6 +160,14 @@ func (n *node) answer(args []string) (fakedocker.Answer, bool) {
 		return a, true
 	}
 	last := plain[len(plain)-1]
+	// a container the fake's own model runs (the release work keeper's run -d, qits-5028)
+	ref := last
+	if key == "exec" && len(plain) > 1 {
+		ref = plain[1]
+	}
+	if n.find(ref) == nil && n.fake.Holds(ref) {
+		return fakedocker.Answer{}, false
+	}
 	switch key {
 	case "create":
 		return n.create(plain[1:]), true
@@ -254,6 +262,9 @@ func (n *node) answer(args []string) (fakedocker.Answer, bool) {
 		}
 		if slices.Contains(plain, "{{.Mountpoint}}") {
 			return fakedocker.Answer{Out: "/var/lib/docker/volumes/" + last + "/_data\n"}, true
+		}
+		if strings.Contains(plain[len(plain)-2], `.Options "device"`) {
+			return fakedocker.Answer{Out: last + "|" + n.fake.VolumeOptions(last)["device"] + "\n"}, true
 		}
 		return fakedocker.Answer{Out: last + "\n"}, true
 	}
@@ -486,8 +497,8 @@ func newFixture(t *testing.T, opts ...option) *fixture {
 	env.Docker.PullDeadline = 20 * time.Second
 	deps := Deps{OwnImage: func(context.Context) string { return "registry.example/qits-system-runner:1" }}
 	seams := Seams{Room: pulls.NewRoom(nil, nil, settings.Reserve{}, nil), Pulls: pulls.Config{NoPause: true},
-		HelperSuffix: func() string { return "abc123" }, NoTicker: true,
-		Execs: func(d *execs.Deps) { d.WatchRun = nil }}
+		NoTicker: true,
+		Execs:    func(d *execs.Deps) { d.WatchRun = nil }}
 	for _, o := range opts {
 		o(&env, &deps, &seams)
 	}

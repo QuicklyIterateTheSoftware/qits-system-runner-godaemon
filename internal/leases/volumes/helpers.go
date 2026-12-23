@@ -19,7 +19,9 @@ import (
 // runner's owner label, so a helper left by a call that timed out never holds
 // the name of the next one; and a call that timed out has its helper removed
 // with `docker rm -f` in the background, which never blocks the caller. What
-// is still left is the housekeeping's to remove by the owner label.
+// is still left is the housekeeping's to remove by the owner label. The
+// release work runs none since qits-5028 (its keeper, keeper.go); the sign-in
+// and the node mirror still do.
 type Helpers struct {
 	targetID string
 	docker   *runner.Docker

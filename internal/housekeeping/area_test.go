@@ -177,7 +177,7 @@ func (f *areaFixture) advance(d time.Duration) {
 	f.mu.Unlock()
 }
 
-const leftoverListing = "docker ps -a --filter label=qits.system.runner=r1 --format {{.ID}}|{{.Label \"qits.system.runner.lease\"}}"
+const leftoverListing = "docker ps -a --filter label=qits.system.runner=r1 --format {{.ID}}|{{.Label \"qits.system.runner.lease\"}}|{{.Label \"qits.system.runner.keeper\"}}"
 
 func TestThePassesRunInOrderOwnFirstTheOtherAreasNextTheHostCleanupLast(t *testing.T) {
 	var order []string
@@ -241,6 +241,22 @@ func TestAHelperLeftBehindIsRemovedByLabelOnceItOutstaysTheStrayWindow(t *testin
 	f.area.left.wait()
 	equalSlices(t, []string{"docker logs --tail 200 helper1", "docker rm -f helper1"},
 		append(f.fake.starting("docker logs"), f.fake.starting("docker rm")...), "its output first, then by id")
+}
+
+// qits-5028: the release work keeper belongs to no lease and stands for good;
+// it is no helper left behind, however long it is seen.
+func TestAStandingKeeperIsNeverTakenForAHelperLeftBehind(t *testing.T) {
+	f := newAreaFixture(nil, Options{})
+	f.fake.answer(leftoverListing, "keeper1||release-work\nhelper1||\n")
+	f.fake.answer("docker logs --tail 200 helper1", "")
+	f.fake.answer("docker rm -f", "")
+	f.area.Reconcile(ctx, nil)
+	f.area.left.wait()
+	f.advance(StrayAfter + time.Minute)
+	f.area.Reconcile(ctx, nil)
+	f.area.left.wait()
+	equalSlices(t, []string{"docker rm -f helper1"}, f.fake.starting("docker rm"), "the helper goes, the keeper stays")
+	equal(t, 0, len(f.kicks))
 }
 
 func TestAHelperThatGoesByItselfIsForgottenAndAListingFailureRemovesNothing(t *testing.T) {

@@ -44,7 +44,6 @@ type Domain struct {
 	volumes     *volumes.Volumes
 	containers  *containers.Containers
 	network     *Network
-	helpers     *volumes.Helpers
 	releaseWork *volumes.ReleaseWork
 	pulls       *pulls.Pulls
 	room        *pulls.Room
@@ -89,8 +88,6 @@ type Seams struct {
 	Pulls pulls.Config
 	// Execs adjusts the execs' deps before they are made.
 	Execs func(*execs.Deps)
-	// HelperSuffix names the helpers' per-call suffix.
-	HelperSuffix func() string
 	// UserNamespaces is the image builders' profile; nil is the one under the state directory.
 	UserNamespaces *slots.UserNamespaceProfile
 	// NoTicker leaves the shrink retry ticker off.
@@ -115,11 +112,7 @@ func NewWith(env runner.Env, deps Deps, seams Seams) (*Domain, error) {
 	d.own = &ownImage{docker: env.Docker, self: selfContainer}
 	d.volumes = volumes.New(targetID, env.Runner.Volumes)
 	d.containers = containers.New(targetID, env.Docker, log)
-	d.helpers = volumes.NewHelpers(targetID, env.Docker, log)
-	if seams.HelperSuffix != nil {
-		d.helpers.Suffix = seams.HelperSuffix
-	}
-	d.releaseWork = volumes.NewReleaseWork(env.Docker, d.volumes, d.knownOwnImage, d.helpers, log)
+	d.releaseWork = volumes.NewReleaseWork(env.Docker, d.volumes, d.knownOwnImage, log)
 	cfg := seams.Pulls
 	cfg.Settled = func(string) { d.env.Kick() }
 	cfg.Log = log
@@ -232,7 +225,7 @@ func (d *Domain) ownImage(ctx context.Context) string {
 }
 
 // knownOwnImage is the runner's own image as last read: the release work's
-// helpers run it, and it is read again at every Ack and look while unknown.
+// keeper runs it, and it is read again at every Ack and look while unknown.
 func (d *Domain) knownOwnImage() string {
 	if d.deps.OwnImage != nil {
 		return d.deps.OwnImage(d.ctx)
