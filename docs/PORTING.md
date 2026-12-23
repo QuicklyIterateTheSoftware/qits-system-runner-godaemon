@@ -343,7 +343,7 @@ overlay but none -> None; else tunnel resolvers [ ] port the five tests.
 | Java | Go file |
 |---|---|
 | ClaudeHandOver (enabled parsed: `Runner.ClaudeHandover`), ClaudeFirstRun | handover.go, firstrun.go |
-| EgressCredentialDoor | egress.go (pact deferred: pact-go needs cgo) |
+| EgressCredentialDoor | egress.go (pact: internal/contracts) |
 | LoginProbe | probe.go (absent 5 min, present 1 h) |
 | SignIns, SignInProcesses, SignInTranscript | signins.go, processes.go, transcript.go |
 | RegistryLogin (toolkit) | registry.go |
