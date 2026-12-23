@@ -403,17 +403,23 @@ func (a *Area) Stop() {
 // area's own goroutine. Java: SignIns.start.
 //
 //   - Claude Code: claude auth status first, as the probe asks it; already
-//     logged in is SUCCEEDED at once, with the first-run keys merged. Else
-//     STARTING, then docker run --rm --name <sign-in-claude> -i --user 1000
-//     --entrypoint claude -v <credential>:/claude-home … <image> auth login;
+//     logged in is SUCCEEDED at once, with the first-run keys merged. A frame
+//     with renew (qits-4997) skips that question and signs in anyway, to
+//     replace a login that is still valid. Else STARTING, then docker run
+//     --rm --name <sign-in-claude> -i --user 1000 --entrypoint claude -v <credential>:/claude-home … <image> auth login;
 //     the url on its visit: line is AWAITING_CODE, and the signInCode's code
 //     goes to its stdin. With the hand-over on, the login mounts a fresh
 //     throwaway volume (qits-system-runner-claude-sign-in-home-<id8>) instead;
 //     on exit 0 what it wrote goes to qits-egress (PUT …?mode=replace), the
 //     credential volume gets the placeholder, and the throwaway volume goes.
+//     So a renewal that fails, is cancelled or expires leaves the login
+//     qits-egress holds, and the credential volume, as they were. With the
+//     hand-over off the login writes into the credential volume itself, and
+//     what a failed renewal leaves there is up to claude auth login.
 //   - Kimi Code: STARTING, then the same with --entrypoint kimi, -e
 //     KIMI_CODE_HOME=/claude-home/.kimi-code and login; its url and user code
-//     are AWAITING_BROWSER.
+//     are AWAITING_BROWSER. It never asks whether it is logged in, so renew
+//     changes nothing for it.
 //
 // Exit 0 is SUCCEEDED (after Claude Code's first-run keys are merged), then
 // the login probe runs. Any other exit is FAILED with the last line the CLI
@@ -448,10 +454,15 @@ func (a *Area) SignIn(_ context.Context, frame protocol.SignIn) {
 		a.refuse(frame, NoImage)
 		return
 	}
-	at := &attempt{a: a, id: frame.SignInID, harness: harness, image: image, state: protocol.SignInStarting}
+	at := &attempt{a: a, id: frame.SignInID, harness: harness, image: image, renew: frame.Renew,
+		state: protocol.SignInStarting}
 	a.running[harness] = at
 	a.mu.Unlock()
-	a.log.Info(fmt.Sprintf("system-runner starts sign-in %s for %s", at.id, harness))
+	renewing := ""
+	if at.renew {
+		renewing = " (a renewal)"
+	}
+	a.log.Info(fmt.Sprintf("system-runner starts sign-in %s for %s%s", at.id, harness, renewing))
 	cancel := a.after(a.timing.SignInDeadline, func() {
 		at.stop(protocol.SignInExpired, "nobody finished the sign-in in time")
 	})
@@ -564,6 +575,8 @@ type attempt struct {
 	id      string
 	harness string
 	image   string
+	// renew: sign in even when claude is logged in already.
+	renew bool
 
 	mu         sync.Mutex
 	state      protocol.SignInState
@@ -574,7 +587,7 @@ type attempt struct {
 	expiry     func()
 }
 
-// run prepares, asks claude's status, then runs the login; on the area's goroutine.
+// run prepares, asks claude's status (not for a renewal), then runs the login; on the area's goroutine.
 func (at *attempt) run() {
 	a := at.a
 	ctx := a.ctx
@@ -582,7 +595,7 @@ func (at *attempt) run() {
 		at.finish(protocol.SignInFailed, cannot)
 		return
 	}
-	if at.harness == HarnessClaude && a.probe.ClaudeState(ctx, at.image, false) == protocol.LoginPresent {
+	if at.harness == HarnessClaude && !at.renew && a.probe.ClaudeState(ctx, at.image, false) == protocol.LoginPresent {
 		at.succeed("already signed in")
 		return
 	}
@@ -731,18 +744,16 @@ func (at *attempt) exited(code int) {
 
 // loggedIn: the CLI logged in. For Claude with the hand-over on, its login
 // goes to qits-egress (mode=replace) and the credential volume gets the
-// placeholder; a refused PUT fails the sign-in. The throwaway volume goes either way.
+// placeholder; a refused PUT fails the sign-in, and one that ended meanwhile
+// (cancelled, expired) sends none. The throwaway volume goes either way.
 func (at *attempt) loggedIn() {
 	a := at.a
 	if a.viaEgress(at.harness) {
-		at.mu.Lock()
-		terminal := at.state.Terminal()
-		at.mu.Unlock()
-		if terminal {
+		if at.ended() {
 			at.dropHome(a.ctx)
 			return
 		}
-		refused := a.probe.HandOver().Replace(a.ctx, at.image, a.names.ClaudeSignInHome())
+		refused := a.probe.HandOver().Replace(a.ctx, at.image, a.names.ClaudeSignInHome(), at.ended)
 		at.dropHome(a.ctx)
 		if refused != "" {
 			at.finish(protocol.SignInFailed, refused)
@@ -750,6 +761,13 @@ func (at *attempt) loggedIn() {
 		}
 	}
 	at.succeed("")
+}
+
+// ended: whether the sign-in reached its terminal state.
+func (at *attempt) ended() bool {
+	at.mu.Lock()
+	defer at.mu.Unlock()
+	return at.state.Terminal()
 }
 
 // succeed is SUCCEEDED, with Claude Code's first-run keys merged first; then the probe.

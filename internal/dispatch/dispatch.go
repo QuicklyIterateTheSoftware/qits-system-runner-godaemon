@@ -229,6 +229,8 @@ func (d *Dispatcher) Capabilities(ctx context.Context, host session.HostFacts) p
 		Docker: host.Docker, Arch: protocol.Ptr(host.Arch), OS: protocol.Ptr(host.OS),
 		Slots: d.env.Settings.Slots, EngineID: d.engineID, Hostname: d.engineHost,
 		CredentialVolume: &credential, Buildkit: true, ReleaseIsolation: true, KVM: d.a.Facts.KVM(),
+		// A signIn with renew signs in although claude is logged in (qits-4997).
+		RenewsSignIn: true,
 	}
 }
 

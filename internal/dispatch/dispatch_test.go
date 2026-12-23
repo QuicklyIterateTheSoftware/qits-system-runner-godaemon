@@ -351,7 +351,7 @@ func TestEveryDomainGoldenFrameIsDispatchedWithoutPanic(t *testing.T) {
 		d.OnFrame(ctx, f, s)
 	}
 	caps := d.Capabilities(ctx, session.HostFacts{Docker: true, Arch: "amd64", OS: "linux"})
-	if *caps.CredentialVolume != "qits-system-runner-dot-claude-abc12345" || !caps.Buildkit || !caps.ReleaseIsolation {
+	if *caps.CredentialVolume != "qits-system-runner-dot-claude-abc12345" || !caps.Buildkit || !caps.ReleaseIsolation || !caps.RenewsSignIn {
 		t.Fatalf("%+v", caps)
 	}
 }
