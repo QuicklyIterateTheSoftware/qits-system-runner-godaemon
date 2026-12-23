@@ -1,8 +1,10 @@
 package session
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -263,6 +265,25 @@ type harness struct {
 	done   chan struct{}
 	code   int
 	cancel context.CancelFunc
+	logs   *lockedLog
+}
+
+// lockedLog is the runtime's log, at debug, for tests that read what it said.
+type lockedLog struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
 }
 
 func start(t *testing.T, tweak func(*settings.Settings)) *harness {
@@ -281,9 +302,9 @@ func startOn(t *testing.T, host *fakeHost, tweak func(*settings.Settings)) *harn
 	if tweak != nil {
 		tweak(&s)
 	}
-	h := &harness{host: host, domain: newFakeDomain(), life: &fakeLifecycle{retire: true}, s: s, done: make(chan struct{})}
+	h := &harness{host: host, domain: newFakeDomain(), life: &fakeLifecycle{retire: true}, s: s, done: make(chan struct{}), logs: &lockedLog{}}
 	h.rt = New(Options{Settings: s, Version: ownVersion, Domain: h.domain, Lifecycle: h.life,
-		Log: logging.Discard(), Host: HostFacts{Docker: true, Arch: "amd64", OS: "linux"}})
+		Log: logging.New(h.logs, slog.LevelDebug), Host: HostFacts{Docker: true, Arch: "amd64", OS: "linux"}})
 	ctx, cancel := context.WithCancel(context.Background())
 	h.cancel = cancel
 	go func() { h.code = h.rt.Run(ctx); close(h.done) }()

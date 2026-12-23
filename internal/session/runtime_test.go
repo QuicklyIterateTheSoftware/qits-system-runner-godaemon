@@ -244,6 +244,29 @@ func TestADeletedRetireDecommissionsAndASupersededOneLeavesWithZero(t *testing.T
 	}
 }
 
+// The host closes the socket right behind a Retire it sent ("superseded", as a successor
+// took over): that close is the retirement. The runner leaves without a WARN and does not
+// dial again.
+func TestTheCloseBehindAnAcceptedRetireIsNoLossAndIsNotRedialled(t *testing.T) {
+	h := start(t, nil)
+	c := h.host.accept()
+	next[protocol.Hello](t, c)
+	c.send(t, protocol.Retire{Reason: protocol.Ptr("superseded by new runner connection")})
+	_ = c.c.Close(websocket.StatusNormalClosure, "superseded")
+	if code := h.exited(t); code != exits.OK || h.life.left != 1 {
+		t.Fatalf("exit %d left %d", code, h.life.left)
+	}
+	logs := h.logs.String()
+	if strings.Contains(logs, "lost its socket") || strings.Contains(logs, "level=WARN") {
+		t.Fatalf("a retirement logged as a loss:\n%s", logs)
+	}
+	select {
+	case extra := <-h.host.conns:
+		t.Fatalf("dialled again after its retirement: %v", extra)
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
 func TestAnyOtherCloseIsRedialledAndACarriedLeaseTheHostDidNotKeepIsDropped(t *testing.T) {
 	h := start(t, nil)
 	c := h.host.accept()

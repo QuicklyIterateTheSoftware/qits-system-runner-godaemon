@@ -114,8 +114,11 @@ type Runtime struct {
 	quarantined atomic.Bool
 	acked       atomic.Bool
 	ending      atomic.Bool
-	ackMu       sync.Mutex
-	ackedSlots  atomic.Int64
+	// leaving is set as a Retire is accepted, before the host closes the socket behind it
+	// ("superseded"): that close is the retirement, not a loss to redial.
+	leaving    atomic.Bool
+	ackMu      sync.Mutex
+	ackedSlots atomic.Int64
 
 	exitOnce sync.Once
 	exit     chan int
@@ -227,9 +230,9 @@ func (r *Runtime) shutdown() {
 func (r *Runtime) dialLoop(ctx context.Context, client Credentials) {
 	t := r.o.Settings.Timing
 	backoff := t.InitialBackoff
-	for ctx.Err() == nil && !r.ending.Load() {
+	for ctx.Err() == nil && !r.ending.Load() && !r.leaving.Load() {
 		connectedOnce, err := r.connect(ctx, client)
-		if r.ending.Load() || ctx.Err() != nil {
+		if r.ending.Load() || r.leaving.Load() || ctx.Err() != nil {
 			return
 		}
 		if connectedOnce {
@@ -420,6 +423,12 @@ func (r *Runtime) closed(ctx context.Context, conn *websocket.Conn, err error) {
 		r.decommission(ctx, "the host closed the socket: "+DeletedReason)
 		return
 	}
+	if r.leaving.Load() {
+		// Retired: the host closes the socket behind its Retire, and this process leaves.
+		r.log.Info(fmt.Sprintf("%s's socket to %s closed after its retirement: %s", identity.LogName, identity.HostName, err))
+		_ = conn.CloseNow()
+		return
+	}
 	r.log.Warn(fmt.Sprintf("%s lost its socket to %s: %s; redialling", identity.LogName, identity.HostName, err))
 	_ = conn.CloseNow()
 	r.ledger.Suspend()
@@ -489,6 +498,7 @@ func (r *Runtime) lifecycle(ctx context.Context, f protocol.Frame) bool {
 			return true
 		}
 		if r.o.Lifecycle == nil || r.o.Lifecycle.Retire(ctx, m) {
+			r.leaving.Store(true)
 			go r.leave(ctx)
 		}
 	case protocol.Quarantined:
