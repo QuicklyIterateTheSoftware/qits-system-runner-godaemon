@@ -197,6 +197,24 @@ func TestALogStartedWithASecretTheRunnerNoLongerHoldsIsWithheld(t *testing.T) {
 	})
 }
 
+// qits-4809: the stand-in of a lease this runner cannot read has no spec, so no secrets to redact.
+func TestALogOfALeaseWithoutAReadableSpecIsWithheld(t *testing.T) {
+	shells(t, func(t *testing.T, h *harness) {
+		h.start("u1", nil, "sh", "-c", "echo "+secret)
+		h.awaitEnd("u1")
+		e, _ := h.entry(l1)
+		e.Spec = nil
+		h.put(e)
+		zero := int64(0)
+		r := h.execs.Exec(context.Background(), protocol.Exec{RequestID: "x", Op: protocol.ExecLogPage, LeaseID: l1,
+			ExecID: ptr("u1"), Offset: &zero, SecretEnv: ptr(false)})
+		status(t, protocol.StatusRefused, r)
+		if !strings.Contains(*r.Detail, "withheld") {
+			t.Fatal(*r.Detail)
+		}
+	})
+}
+
 func TestASecretIsRedactedAcrossPageBoundariesAndFromAnyOffset(t *testing.T) {
 	s := []byte("page-boundary-secret")
 	log := bytes.Repeat([]byte("a"), PageBytes+100)

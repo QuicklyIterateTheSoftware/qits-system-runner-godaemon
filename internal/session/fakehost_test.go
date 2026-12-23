@@ -205,19 +205,32 @@ type fakeLifecycle struct {
 	firstCtx  context.Context
 	decom     int
 	decomErr  error
+	intake    runner.Intake
 }
 
-// Upgrade keeps selfupdate's contract on intake: another version drains it,
-// the runner's own (ownVersion, the harness's) serves it again.
+// Upgrade keeps selfupdate's contract on intake: another version pulls while
+// it serves (pulled finishes that pull), the runner's own (ownVersion, the
+// harness's) serves it again.
 func (l *fakeLifecycle) Upgrade(_ context.Context, u protocol.Upgrade, intake runner.Intake) {
 	l.mu.Lock()
 	l.upgrades = append(l.upgrades, u)
+	l.intake = intake
 	l.mu.Unlock()
 	if u.Version != nil && *u.Version == ownVersion {
 		intake.Serve()
-	} else {
-		intake.Drain()
 	}
+}
+
+// pulled is selfupdate's pull of version done: UpgradeReady on the session, then the drain.
+func (l *fakeLifecycle) pulled(t *testing.T, s runner.Sender, version string) {
+	t.Helper()
+	l.mu.Lock()
+	intake := l.intake
+	l.mu.Unlock()
+	if err := s.Send(context.Background(), protocol.UpgradeReady{Version: protocol.Ptr(version)}); err != nil {
+		t.Fatal(err)
+	}
+	intake.Drain()
 }
 func (l *fakeLifecycle) Retire(context.Context, protocol.Retire) bool { return l.retire }
 func (l *fakeLifecycle) Leave(context.Context) {

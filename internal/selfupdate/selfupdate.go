@@ -35,9 +35,10 @@ import (
 // SelfUpdate is the area's interface. The session calls it; see
 // session.Lifecycle, which wiring.lifecycle builds from this and housekeeping.
 type SelfUpdate interface {
-	// Upgrade takes the host's pin. Another version starts the rollover: intake
-	// drains, then pull (sha256 nil when the server sent ""), wait for
-	// Quiescent, start the successor, watch for its Retire; it replaces a
+	// Upgrade takes the host's pin. Another version starts the rollover: pull
+	// while still serving (sha256 nil when the server sent ""), then say
+	// UpgradeReady and drain intake, wait for Quiescent, start the successor,
+	// watch for its Retire; it replaces a
 	// rollover to a third version that has no successor yet. Its own version
 	// calls a rollover without a successor off and serves intake again. Never
 	// blocks: the docker work runs on the Updater's own goroutine.
@@ -114,11 +115,15 @@ func WithTiming(t Timing) Option { return func(u *Updater) { u.timing = t } }
 // WithClient replaces the client pair read from client.json (tests).
 func WithClient(c ClientPair) Option { return func(u *Updater) { u.client = c } }
 
+// WithSender replaces env.Session as where UpgradeReady goes (tests).
+func WithSender(s runner.Sender) Option { return func(u *Updater) { u.sender = s } }
+
 // Updater is the self-update: a runner is a container, and becoming another
 // version is starting another container and getting out of its way. Docker's
 // restart policy supervises. Java: the toolkit's SelfUpdate and Decommission.leave.
 //
-//	Upgrade{version, image, sha256} -> intake drains; pull under a throwaway login, check the digest
+//	Upgrade{version, image, sha256} -> pull under a throwaway login, check the digest, still serving
+//	the pull worked                 -> UpgradeReady{version} to the host, then intake drains
 //	Upgrade{its own version}        -> a rollover with no successor yet is called off; intake serves
 //	the domain is quiescent         -> docker run the successor: own parameters, new image/name/label
 //	Retire within the watch         -> Leave (docker update --restart=no self), exit 0
@@ -143,6 +148,7 @@ type Updater struct {
 	quiescent  func() bool
 	networking func(context.Context) runner.SuccessorNetworking
 	images     *housekeeping.RunnerImages
+	sender     runner.Sender // UpgradeReady's way to the host: env.Session
 	log        *slog.Logger
 	swept      atomic.Bool
 	work       *worker
@@ -184,6 +190,9 @@ func New(env runner.Env, quiescent func() bool, networking func(context.Context)
 	}
 	if u.client == nil {
 		u.client = StateClient(env.Settings.StateDir)
+	}
+	if u.sender == nil && env.Session != nil {
+		u.sender = env.Session
 	}
 	u.login = NewRegistryLogin(u.docker, u.client, u.log)
 	u.images = housekeeping.NewRunnerImages(u.docker, u.self, u.log)
@@ -239,7 +248,13 @@ func (u *Updater) Upgrade(ctx context.Context, up protocol.Upgrade, intake runne
 	}
 	u.mu.Lock()
 	if u.target != nil && *u.target.Version == version {
+		// The host sends it again on every reconnect: an UpgradeReady the old
+		// socket lost is said again on this one.
+		again, gen := u.pulled && u.drained && u.successor == "", u.gen
 		u.mu.Unlock()
+		if again {
+			u.work.execute(func() { u.ready(gen) })
+		}
 		return
 	}
 	if u.successor != "" {
@@ -251,7 +266,6 @@ func (u *Updater) Upgrade(ctx context.Context, up protocol.Upgrade, intake runne
 	replaced := u.target
 	u.stopTimers()
 	u.gen++
-	gen := u.gen
 	target := up
 	u.target = &target
 	// The session's ctx ends with its socket; the rollover outlives a reconnect
@@ -266,12 +280,10 @@ func (u *Updater) Upgrade(ctx context.Context, up protocol.Upgrade, intake runne
 	if replaced != nil {
 		u.log.Info(fmt.Sprintf("%s's rollover to %s is replaced by one to %s", who, *replaced.Version, version))
 	}
-	u.log.Info(fmt.Sprintf("%s upgrade to %s requested; draining", who, version))
-	// Intake closes as the Upgrade arrives. The rollover asks for it through
-	// drain, so the moment can move (to after a good pull) without the session.
-	u.drain(gen)
+	u.log.Info(fmt.Sprintf("%s upgrade to %s requested; pulling it while it still serves", who, version))
+	// Intake closes only once the pull worked: ready, from attempt.
 	if u.self == "" {
-		u.log.Warn(fmt.Sprintf("%s is not running in a docker container, so it cannot start a successor; it stays draining until it is replaced by hand", who))
+		u.log.Warn(fmt.Sprintf("%s is not running in a docker container, so it cannot start a successor; it pulls nothing and serves until it is replaced by hand", who))
 		return
 	}
 	u.Poke()
@@ -286,16 +298,46 @@ func (u *Updater) generation() uint64 {
 	return u.gen
 }
 
-// drain closes the session's intake for the rollover of generation gen, once.
-// Under u.mu, so a call-off cannot serve between the check and the drain.
-func (u *Updater) drain(gen uint64) {
+// ready is the pull of generation gen done: UpgradeReady to the host (which
+// stops giving this runner work), then intake drains. A rollover replaced or
+// called off since says nothing. A lost frame is said again on the host's
+// next Upgrade of the same version (it sends one on every reconnect).
+func (u *Updater) ready(gen uint64) {
 	u.mu.Lock()
-	defer u.mu.Unlock()
-	if gen != u.gen || u.target == nil || u.intake == nil {
+	if gen != u.gen || u.target == nil {
+		u.mu.Unlock()
 		return
 	}
-	u.intake.Drain()
-	u.drained = true
+	version, ctx := *u.target.Version, u.ctx
+	u.mu.Unlock()
+	if u.sender != nil {
+		sendCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		err := u.sender.Send(sendCtx, protocol.UpgradeReady{Version: protocol.Ptr(version)})
+		cancel()
+		if err != nil {
+			u.log.Warn(fmt.Sprintf("%s could not tell the host it is ready to roll over to %s: %s; it says so again on the next Upgrade",
+				identity.LogName, version, err))
+		}
+	}
+	if u.drain(gen) {
+		u.log.Info(fmt.Sprintf("%s is ready to roll over to %s; draining", identity.LogName, version))
+	}
+}
+
+// drain closes the session's intake for the rollover of generation gen, once.
+// Under u.mu, so a call-off cannot serve between the check and the drain.
+// False when the rollover is no longer gen's.
+func (u *Updater) drain(gen uint64) bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if gen != u.gen || u.target == nil {
+		return false
+	}
+	if u.intake != nil {
+		u.intake.Drain()
+		u.drained = true
+	}
+	return true
 }
 
 // callOff is the pin back at this runner's own version: a rollover with no
@@ -528,6 +570,7 @@ func (u *Updater) attempt(gen uint64) {
 			return // replaced or called off while the pull ran
 		}
 		u.log.Info(fmt.Sprintf("%s pulled %s", who, *up.Image))
+		u.ready(gen)
 	}
 	if u.work.stopped() {
 		return // halted, or the process is ending, while the pull ran
@@ -586,6 +629,10 @@ func (u *Updater) retry(gen uint64, up *protocol.Upgrade, why string) {
 	u.failures++
 	doubled := u.timing.FirstRetry << min(u.failures-1, 20)
 	delay := min(u.timing.MaxRetry, max(time.Millisecond, doubled))
+	still := "serving"
+	if u.drained || u.pulled { // pulled: UpgradeReady is said, the host drains it
+		still = "draining"
+	}
 	u.work.cancel(u.retryT)
 	var t *time.Timer
 	t = u.work.after(delay, func() {
@@ -598,8 +645,8 @@ func (u *Updater) retry(gen uint64, up *protocol.Upgrade, why string) {
 	})
 	u.retryT = t
 	u.mu.Unlock()
-	u.log.Warn(fmt.Sprintf("%s could not roll over to %s: %s; still draining, retrying in %ds",
-		identity.LogName, *up.Version, why, max(1, int64(delay/time.Second))))
+	u.log.Warn(fmt.Sprintf("%s could not roll over to %s: %s; still %s, retrying in %ds",
+		identity.LogName, *up.Version, why, still, max(1, int64(delay/time.Second))))
 }
 
 // pull pulls the image under the runner's own login and checks its digest when the host sent one.

@@ -1,0 +1,317 @@
+{
+  "consumer": {
+    "name": "qits-system-runner-godaemon"
+  },
+  "interactions": [
+    {
+      "comments": {
+        "references": {
+          "qits-call": {
+            "app": "qits-network-access-service",
+            "operationId": "getNodeTunnel"
+          },
+          "qits-trigger": {
+            "app": "qits-system-runner-godaemon",
+            "kind": "schedule",
+            "schedule": "the node tunnel round, every 5 min"
+          }
+        }
+      },
+      "description": "the node tunnel round, every 5 min: getNodeTunnel (a newer binary)",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "an announced private edge",
+          "params": {
+            "publicKey": "AAAAAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAc="
+          }
+        }
+      ],
+      "request": {
+        "headers": {
+          "Authorization": [
+            "Bearer a-contract-test-bearer"
+          ],
+          "If-None-Match": [
+            "\"fa8ccd33ca68ec27a088759d1d18a95bc9ee2245613a44f42c7424e5086eb505\""
+          ]
+        },
+        "matchingRules": {
+          "header": {
+            "If-None-Match": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "regex",
+                  "regex": "^\"fa8ccd33ca68ec27a088759d1d18a95bc9ee2245613a44f42c7424e5086eb505\"$"
+                }
+              ]
+            }
+          }
+        },
+        "method": "GET",
+        "path": "/network-access/api/nodes/qits-node-tunnel"
+      },
+      "response": {
+        "body": {
+          "content": "cWl0cy1ub2RlLXR1bm5lbCBzdGFuZC1pbiBmb3IgdGhlIHN1aXRlCg==",
+          "contentType": "application/octet-stream",
+          "encoded": "base64"
+        },
+        "headers": {
+          "Content-Type": [
+            "application/octet-stream"
+          ],
+          "ETag": [
+            "\"d16fbf9e624eddb6471c60f49973c4dbe3e8106d93869aa23a8ecee1fe9702a9\""
+          ]
+        },
+        "matchingRules": {
+          "header": {
+            "ETag": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "regex",
+                  "regex": "^\"d16fbf9e624eddb6471c60f49973c4dbe3e8106d93869aa23a8ecee1fe9702a9\"$"
+                }
+              ]
+            }
+          }
+        },
+        "status": 200
+      },
+      "transport": "http",
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "comments": {
+        "references": {
+          "qits-call": {
+            "app": "qits-network-access-service",
+            "operationId": "getNodeTunnel"
+          },
+          "qits-trigger": {
+            "app": "qits-system-runner-godaemon",
+            "kind": "schedule",
+            "schedule": "the node tunnel round, every 5 min"
+          }
+        }
+      },
+      "description": "the node tunnel round, every 5 min: getNodeTunnel (the node's binary is current)",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "an announced private edge",
+          "params": {
+            "publicKey": "AAAAAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAc="
+          }
+        }
+      ],
+      "request": {
+        "headers": {
+          "Authorization": [
+            "Bearer a-contract-test-bearer"
+          ],
+          "If-None-Match": [
+            "\"d16fbf9e624eddb6471c60f49973c4dbe3e8106d93869aa23a8ecee1fe9702a9\""
+          ]
+        },
+        "matchingRules": {
+          "header": {
+            "If-None-Match": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "regex",
+                  "regex": "^\"d16fbf9e624eddb6471c60f49973c4dbe3e8106d93869aa23a8ecee1fe9702a9\"$"
+                }
+              ]
+            }
+          }
+        },
+        "method": "GET",
+        "path": "/network-access/api/nodes/qits-node-tunnel"
+      },
+      "response": {
+        "status": 304
+      },
+      "transport": "http",
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "comments": {
+        "references": {
+          "qits-call": {
+            "app": "qits-network-access-service",
+            "operationId": "getNodeTunnelAnswer"
+          },
+          "qits-trigger": {
+            "app": "qits-system-runner-godaemon",
+            "kind": "schedule",
+            "schedule": "the node tunnel round, every 5 min"
+          }
+        }
+      },
+      "description": "the node tunnel round, every 5 min: getNodeTunnelAnswer",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "a joined node",
+          "params": {
+            "peerId": "00000000-0000-4000-8000-000000000001",
+            "targetId": "00000000-0000-4000-8000-000000000002"
+          }
+        }
+      ],
+      "request": {
+        "generators": {
+          "path": {
+            "expression": "/network-access/api/nodes/${targetId}/tunnel",
+            "type": "ProviderState"
+          }
+        },
+        "headers": {
+          "Authorization": [
+            "Bearer a-contract-test-bearer"
+          ]
+        },
+        "matchingRules": {
+          "path": {
+            "combine": "AND",
+            "matchers": [
+              {
+                "match": "type"
+              }
+            ]
+          }
+        },
+        "method": "GET",
+        "path": "/network-access/api/nodes/00000000-0000-4000-8000-000000000002/tunnel"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "edge": {
+              "dnsAddress": "100.96.0.1",
+              "domain": "wohlben.eu",
+              "listenPort": 47812,
+              "mtu": 1380,
+              "publicAddress": "46.224.171.33",
+              "publicKey": "AAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAc=",
+              "tunnelCidr": "100.96.0.0/24"
+            },
+            "peerId": "00000000-0000-4000-8000-000000000001",
+            "tunnelIp": "100.96.0.11"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "body": {
+            "$.edge.dnsAddress": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            },
+            "$.edge.domain": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            },
+            "$.edge.listenPort": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "number"
+                }
+              ]
+            },
+            "$.edge.mtu": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "number"
+                }
+              ]
+            },
+            "$.edge.publicAddress": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            },
+            "$.edge.publicKey": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            },
+            "$.edge.tunnelCidr": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            },
+            "$.peerId": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "regex",
+                  "regex": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+                }
+              ]
+            },
+            "$.tunnelIp": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            }
+          },
+          "header": {
+            "Content-Type": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "regex",
+                  "regex": "application/json.*"
+                }
+              ]
+            }
+          }
+        },
+        "status": 200
+      },
+      "transport": "http",
+      "type": "Synchronous/HTTP"
+    }
+  ],
+  "metadata": {
+    "pactSpecification": {
+      "version": "4.0"
+    }
+  },
+  "provider": {
+    "name": "qits-network-access-service"
+  }
+}

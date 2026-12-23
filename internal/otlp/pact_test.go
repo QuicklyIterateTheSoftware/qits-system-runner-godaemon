@@ -8,26 +8,13 @@ import (
 	"time"
 )
 
-// TestTheLogExportIsTheRequestTheJavaPactRecords pins, without pact-go (it
-// needs cgo), the one interaction the Java runner's consumer pact with
-// qits-observability-goservice records:
-// pacts/qits-system-runner-daemon_qits-runner-javalib_qits-observability-goservice.json,
-// "the log export interval: exportLogs", provider state "an empty telemetry
-// buffer", driven as ToolkitDrives.logExport drives it (one line logged, the
-// timer an hour out, so the stop's send is the only one).
-//
-// What it covers, as the pact does:
-//   - method POST, path /observability/api/otel/v1/logs (settings.TelemetryPath + LogsPath
-//     below the observability host);
-//   - header Content-Type: application/x-protobuf;
-//   - header Authorization: Bearer <token>, the runner's bearer verbatim (the pact's
-//     ${authorization} provider-state generator, "Bearer qits_tok_contract-telemetry");
-//   - the response is read for its status only (200), nothing of its body.
-//
-// Beyond the pact, which cannot match protobuf: the body is one
-// ExportLogsServiceRequest, decoded by the schema's field numbers, with one
-// resource, the toolkit's scope and the line that was logged.
-func TestTheLogExportIsTheRequestTheJavaPactRecords(t *testing.T) {
+// TestTheLogExportIsOneDecodableRequest is what the consumer pact with
+// qits-observability-goservice (internal/contracts, "exportLogs") cannot hold,
+// for a pact does not match protobuf: beside the pact's method, path and
+// headers, the body is one ExportLogsServiceRequest, decoded by the schema's
+// field numbers, with one resource, the toolkit's scope and the line that was
+// logged. The timer is an hour out, so the stop's send is the only one.
+func TestTheLogExportIsOneDecodableRequest(t *testing.T) {
 	c := newCollector(t)
 	a := newArea(t, c, Settings{16, 16, time.Hour}, nil)
 	a.Start(context.Background(), token("qits_tok_contract-telemetry"))

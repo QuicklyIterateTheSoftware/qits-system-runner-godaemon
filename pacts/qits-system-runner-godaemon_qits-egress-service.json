@@ -1,8 +1,92 @@
 {
   "consumer": {
-    "name": "qits-system-runner-daemon"
+    "name": "qits-system-runner-godaemon"
   },
   "interactions": [
+    {
+      "comments": {
+        "references": {
+          "qits-call": {
+            "app": "qits-egress-service",
+            "operationId": "putClaudeCredential"
+          },
+          "qits-trigger": {
+            "app": "qits-system-runner-godaemon",
+            "event": "a claude sign-in",
+            "kind": "event"
+          }
+        }
+      },
+      "description": "a claude sign-in: putClaudeCredential",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "no claude credential is held",
+          "params": {
+            "authorization": "Bearer contract-qits-target-runner"
+          }
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "accessToken": "contract-handed-over-access-token",
+            "expiresAt": 1796126400000,
+            "rateLimitTier": "default_claude_max_20x",
+            "refreshToken": "contract-handed-over-refresh-token",
+            "refreshTokenExpiresAt": 1827662400000,
+            "scopes": [
+              "user:inference",
+              "user:profile",
+              "user:sessions:claude_code"
+            ],
+            "subscriptionType": "max"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "generators": {
+          "header": {
+            "Authorization": {
+              "expression": "${authorization}",
+              "type": "ProviderState"
+            }
+          }
+        },
+        "headers": {
+          "Authorization": [
+            "Bearer contract-qits-target-runner"
+          ],
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "header": {
+            "Authorization": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            }
+          }
+        },
+        "method": "PUT",
+        "path": "/egress/api/claude-credential",
+        "query": {
+          "mode": [
+            "replace"
+          ]
+        }
+      },
+      "response": {
+        "status": 204
+      },
+      "transport": "http",
+      "type": "Synchronous/HTTP"
+    },
     {
       "comments": {
         "references": {
@@ -11,14 +95,13 @@
             "operationId": "getClaudeCredential"
           },
           "qits-trigger": {
-            "app": "qits-system-runner-daemon",
+            "app": "qits-system-runner-godaemon",
             "kind": "schedule",
             "schedule": "claude login probe"
           }
         }
       },
       "description": "claude login probe: getClaudeCredential",
-      "key": "a09fd2f0",
       "pending": false,
       "providerStates": [
         {
@@ -32,7 +115,6 @@
         "generators": {
           "header": {
             "Authorization": {
-              "dataType": "RAW",
               "expression": "${authorization}",
               "type": "ProviderState"
             }
@@ -42,6 +124,18 @@
           "Authorization": [
             "Bearer contract-qits-target-runner"
           ]
+        },
+        "matchingRules": {
+          "header": {
+            "Authorization": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            }
+          }
         },
         "method": "GET",
         "path": "/egress/api/claude-credential"
@@ -85,6 +179,7 @@
         },
         "status": 200
       },
+      "transport": "http",
       "type": "Synchronous/HTTP"
     },
     {
@@ -95,14 +190,13 @@
             "operationId": "getClaudeCredential"
           },
           "qits-trigger": {
-            "app": "qits-system-runner-daemon",
+            "app": "qits-system-runner-godaemon",
             "kind": "schedule",
             "schedule": "claude login probe"
           }
         }
       },
       "description": "claude login probe: getClaudeCredential",
-      "key": "8c626990",
       "pending": false,
       "providerStates": [
         {
@@ -116,7 +210,6 @@
         "generators": {
           "header": {
             "Authorization": {
-              "dataType": "RAW",
               "expression": "${authorization}",
               "type": "ProviderState"
             }
@@ -126,6 +219,18 @@
           "Authorization": [
             "Bearer contract-qits-target-runner"
           ]
+        },
+        "matchingRules": {
+          "header": {
+            "Authorization": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            }
+          }
         },
         "method": "GET",
         "path": "/egress/api/claude-credential"
@@ -169,6 +274,7 @@
         },
         "status": 200
       },
+      "transport": "http",
       "type": "Synchronous/HTTP"
     },
     {
@@ -179,14 +285,13 @@
             "operationId": "putClaudeCredential"
           },
           "qits-trigger": {
-            "app": "qits-system-runner-daemon",
+            "app": "qits-system-runner-godaemon",
             "kind": "schedule",
             "schedule": "claude login probe"
           }
         }
       },
       "description": "claude login probe: putClaudeCredential",
-      "key": "4dcf15e3",
       "pending": false,
       "providerStates": [
         {
@@ -217,7 +322,6 @@
         "generators": {
           "header": {
             "Authorization": {
-              "dataType": "RAW",
               "expression": "${authorization}",
               "type": "ProviderState"
             }
@@ -231,6 +335,18 @@
             "application/json"
           ]
         },
+        "matchingRules": {
+          "header": {
+            "Authorization": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            }
+          }
+        },
         "method": "PUT",
         "path": "/egress/api/claude-credential",
         "query": {
@@ -242,6 +358,7 @@
       "response": {
         "status": 409
       },
+      "transport": "http",
       "type": "Synchronous/HTTP"
     },
     {
@@ -252,14 +369,13 @@
             "operationId": "putClaudeCredential"
           },
           "qits-trigger": {
-            "app": "qits-system-runner-daemon",
+            "app": "qits-system-runner-godaemon",
             "kind": "schedule",
             "schedule": "claude login probe"
           }
         }
       },
       "description": "claude login probe: putClaudeCredential",
-      "key": "3991ac83",
       "pending": false,
       "providerStates": [
         {
@@ -290,7 +406,6 @@
         "generators": {
           "header": {
             "Authorization": {
-              "dataType": "RAW",
               "expression": "${authorization}",
               "type": "ProviderState"
             }
@@ -304,6 +419,18 @@
             "application/json"
           ]
         },
+        "matchingRules": {
+          "header": {
+            "Authorization": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            }
+          }
+        },
         "method": "PUT",
         "path": "/egress/api/claude-credential",
         "query": {
@@ -315,14 +442,14 @@
       "response": {
         "status": 204
       },
+      "transport": "http",
       "type": "Synchronous/HTTP"
     }
   ],
   "metadata": {
     "pactSpecification": {
       "version": "4.0"
-    },
-    "plugins": []
+    }
   },
   "provider": {
     "name": "qits-egress-service"

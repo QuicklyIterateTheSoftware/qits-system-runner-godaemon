@@ -38,6 +38,7 @@ FAILED, sign-ins fail). `docs/PORTING.md` is the brief for porting the areas.
     internal/{identity,exits,logging,heartbeat,statefile,buildinfo}
     internal/{leases,housekeeping,selfupdate,edge,signin,buildplane,nodemirror,facts,otlp}
                                 one area each: interface + not-ported stub
+    internal/contracts/         tests only: the consumer pacts (pacts/) and the call guard
     docker/Dockerfile           static build, smoke probes, docker:29.8.1-cli image
     docs/PORTING.md             Java class -> Go package map, contracts, checklists
 
@@ -70,7 +71,10 @@ Low priority on shared hosts:
 
     nice -n 10 go build ./... && nice -n 10 go vet ./... && nice -n 10 go test ./...
 
-The binary (static, CGO_ENABLED=0):
+`internal/contracts` needs cgo and `libpact_ffi`, as the release's build image has them; without
+them test the rest: `go test $(go list ./... | grep -v internal/contracts)`.
+
+The binary (static, CGO_ENABLED=0; no pact library in it, only the tests import one):
 
     CGO_ENABLED=0 go build -trimpath \
       -ldflags "-X qits.wohlben.eu/qits-system-runner-godaemon/internal/buildinfo.Version=<v>" \
@@ -79,6 +83,22 @@ The binary (static, CGO_ENABLED=0):
 The image: see the header of `docker/Dockerfile`. Its build stage runs the
 Java image's two smoke probes (`QITS_SYSTEM_RUNNER_PRINT_VERSION=1` prints the
 stamped version; a bare start exits 2).
+
+## Contracts
+
+`pacts/` holds one consumer pact per qits service the runner calls over HTTP: qits-system
+(registration), qits-idp (its token), qits-observability (the log export), qits-egress (the claude
+login) and qits-network-access (the node's tunnel). `internal/contracts` writes them through the
+runner's real clients from the providers' golden masters:
+
+    QITS_GOLDEN_UPDATE=true CGO_ENABLED=1 go test ./internal/contracts -run TestOwnPacts
+
+The release's "Pacts (go)" automation does the same and commits the result; the release publishes
+them for `contracts.pacts` in `.config/qits/release.yml`, and the providers' builds verify those of
+the runner versions on the targets. A new outbound call without a pact fails
+`TestEveryCallHasAPact`. The websocket's frames are no pact: qits-system-golib's golden frames hold
+this side's codec (internal/session, internal/dispatch). The registry is dockerd's to call: the
+runner only runs `docker pull`.
 
 ## Running
 
@@ -89,6 +109,14 @@ is the contract: the docker socket, the state volume
 `/qits/host-cgroup`, and `QITS_SYSTEM_RUNNER_{ID,SLOTS,URL,REGISTRATION_TOKEN}`
 plus tuning. `qits-system-runner health` answers from the heartbeat file, for
 whoever wants to gate on it; the image has no HEALTHCHECK, as the Java one had none.
+
+Self-update (`QITS_SYSTEM_RUNNER_SELF_UPDATE`, on unless the runner is
+deployer-managed): the Hello says `pullsBeforeDrain`. On an Upgrade to another
+version the runner pulls the image while it still serves; once the pull worked
+it sends `upgradeReady{version}` (qits-system stops giving it work) and drains,
+waits for its domain to be quiescent and starts its successor. A failed pull
+leaves it serving and retries, 30 s doubling to 10 min. An Upgrade to its own
+version calls a rollover off until its successor is starting (qits-4786).
 
 Exit codes: 0 orderly (retired, decommissioned, credentials revoked),
 2 misconfigured, 3 qits-system unreachable at registration, 4 capability
