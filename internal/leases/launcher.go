@@ -74,6 +74,8 @@ type keptPreparer struct {
 	// review, N7).
 	silentSince time.Time
 	warned      bool
+	// busy: its new image is here, and it is kept for its commands alone.
+	busy bool
 }
 
 type appliedMemory struct {
@@ -367,6 +369,20 @@ func (l *Launcher) Kept(leaseID string) bool {
 	return ok
 }
 
+// KeptBusy is the leases of Kept whose new image is here, so that only their
+// commands keep the old container.
+func (l *Launcher) KeptBusy() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var out []string
+	for id, k := range l.kept {
+		if k.busy {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
 // changes tells the listings that the lease's container is made, started,
 // replaced or removed now, until the returned func is called (qits-4383):
 // what a listing reads of it meanwhile may be the middle of the change.
@@ -656,7 +672,8 @@ func (l *Launcher) run(ctx context.Context, entry protocol.LeaseEntry, images pr
 		defer settle()
 		gone = l.stopAndRemove(ctx, driver, name, deadline)
 	}
-	if there && policy.Preparer() && seen.Running() && !seen.Goes() && !replacing {
+	if there && entry.SlotType == protocol.SlotRelease && seen.Running() && !seen.Goes() && !replacing {
+		// commands run in a request's container as in a preparer (qits-5044).
 		// qits-4734: the old preparer runs on, on this lease's lane alone. Its
 		// new image is asked after, and its memory set, without a turn: it
 		// takes one only around its replacement (qits-4294 second review, N6).
@@ -720,10 +737,10 @@ const (
 // for now (qits-4734), else runs replace, which reports false when the lease
 // has no turn and so did nothing. Every release request of the node needs it,
 // so it goes only once the new image is here (gigabytes, minutes on a slow
-// line) and no command runs in it. A pull that fails is tried again from a
-// later estate, as the pulls say; one that cannot be looked into for UnreadMax
-// is replaced all the same, and one that docker leaves every look into
-// unanswered for UnansweredMax too. Never waits on the pull, and holds nothing
+// line), no command runs in it and the logs of its commands were read. A
+// pull that fails is tried again from a later estate, as the pulls say; one
+// that cannot be looked into for UnreadMax is replaced all the same, and one
+// that docker leaves every look into unanswered for UnansweredMax too. Never waits on the pull, and holds nothing
 // but this lease's lane and, around replace, its exec limit.
 func (l *Launcher) keepsPreparer(ctx context.Context, entry protocol.LeaseEntry, name string, replace func() bool) preparerFate {
 	leaseID := entry.LeaseID
@@ -774,7 +791,7 @@ func (l *Launcher) keepsPreparer(ctx context.Context, entry protocol.LeaseEntry,
 		return preparerReplaced
 	}
 	now := l.now()
-	next := keptPreparer{}
+	next := keptPreparer{busy: true}
 	// Only a look docker answered with an error counts as one that could not
 	// be read: on a slow node a look that times out, or is backed off after
 	// one, says nothing of the container, and replacing it would kill the

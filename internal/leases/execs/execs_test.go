@@ -8,12 +8,15 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"qits.wohlben.eu/qits-integrations-golib/docker"
 	"qits.wohlben.eu/qits-system-golib/protocol"
 
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/names"
@@ -1268,9 +1271,14 @@ func TestAWatchersDockerExecIsKnownByItsPidWhileItsCommandRuns(t *testing.T) {
 
 func TestAnIdleActRunsOnlyWhileNoCommandRunsOrStartsInTheContainer(t *testing.T) {
 	shells(t, func(t *testing.T, h *harness) {
+		// a day later no log is waited for and no hold is on
+		var days atomic.Int64
+		later := func(d *Deps) { d.Now = func() time.Time { return time.Now().AddDate(0, 0, int(days.Load())) } }
+		h.execs = h.newExecs(filepath.Join(h.dir, "docker"), later)
 		starting, started := make(chan struct{}), make(chan struct{})
 		var once sync.Once
 		slow := h.newExecs(filepath.Join(h.dir, "docker"), func(d *Deps) {
+			later(d)
 			d.RunStdin = func(context.Context, []string, string, time.Duration) runner.DockerResult {
 				once.Do(func() { close(starting) })
 				<-started
@@ -1287,6 +1295,8 @@ func TestAnIdleActRunsOnlyWhileNoCommandRunsOrStartsInTheContainer(t *testing.T)
 		eq(t, &ShrinkWait{Why: "a command starts in it", ByWork: true}, slow.WhenIdle(context.Background(), l1, "c1", act))
 		close(started)
 		status(t, protocol.StatusOK, <-done)
+		eq(t, &ShrinkWait{Why: "the log of exec s1 is not read yet", ByWork: true}, slow.WhenIdle(context.Background(), l1, "c1", act))
+		days.Add(1)
 		eq(t, (*ShrinkWait)(nil), slow.WhenIdle(context.Background(), l1, "c1", act))
 		eq(t, 1, acts)
 
@@ -1296,6 +1306,7 @@ func TestAnIdleActRunsOnlyWhileNoCommandRunsOrStartsInTheContainer(t *testing.T)
 		eq(t, &ShrinkWait{Why: "exec long runs in it", ByWork: true}, h.execs.WhenIdle(context.Background(), l1, "c1", act))
 		h.writeFile(gofile, "")
 		h.awaitEnd("long")
+		days.Add(1)
 		eq(t, (*ShrinkWait)(nil), h.execs.WhenIdle(context.Background(), l1, "c1", act))
 		eq(t, 2, acts)
 
@@ -1305,5 +1316,116 @@ func TestAnIdleActRunsOnlyWhileNoCommandRunsOrStartsInTheContainer(t *testing.T)
 			t.Fatal(w)
 		}
 		eq(t, 2, acts)
+	})
+}
+
+// qits-5044: a START under way during the look, whose command the look so
+// missed, may be done before the look is.
+func TestAStartThatEndsDuringTheLookIsNoIdleContainer(t *testing.T) {
+	shells(t, func(t *testing.T, h *harness) {
+		starting, looked, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		x := h.newExecs(filepath.Join(h.dir, "docker"), func(d *Deps) {
+			d.RunStdin = func(ctx context.Context, argv []string, stdin string, deadline time.Duration) runner.DockerResult {
+				close(starting)
+				<-looked
+				return Forked(ctx, argv, stdin, deadline)
+			}
+			run := d.Docker
+			d.Docker = runner.NewFakeDocker(run.Binary, run.Deadline, func(ctx context.Context, argv []string, deadline time.Duration) docker.Separated {
+				ran := docker.RunSeparate(ctx, argv, nil, nil, deadline, docker.StdoutCap)
+				if slices.Contains(argv, Shrink) {
+					close(looked)
+					<-done
+				}
+				return ran
+			})
+		})
+		go func() {
+			defer close(done)
+			h.askOn(x, ask{op: protocol.ExecStart, execID: "s1", workdir: h.work, argv: []string{"sleep", "300"}})
+		}()
+		<-starting
+		eq(t, &ShrinkWait{Why: "a command started in it", ByWork: true},
+			x.WhenIdle(context.Background(), l1, "c1", func() { t.Error("its command runs") }))
+		h.cancel("s1")
+	})
+}
+
+// clocked is the harness's execs under a clock the test moves.
+func (h *harness) clocked() func(time.Duration) {
+	var past atomic.Int64
+	began := time.Now()
+	h.execs = h.newExecs(filepath.Join(h.dir, "docker"), func(d *Deps) {
+		d.Now = func() time.Time { return began.Add(time.Duration(past.Load())) }
+	})
+	return func(d time.Duration) { past.Add(int64(d)) }
+}
+
+// why is what keeps the container, "" when it went.
+func (h *harness) why() string {
+	if w := h.execs.WhenIdle(context.Background(), l1, "c1", func() {}); w != nil {
+		return w.Why
+	}
+	return ""
+}
+
+func TestAnEndedCommandsContainerStaysUntilItsLogIsReadToItsEnd(t *testing.T) {
+	shells(t, func(t *testing.T, h *harness) {
+		pass := h.clocked()
+		gofile := filepath.Join(h.dir, "go")
+		h.start("e1", nil, "sh", "-c", "echo one; while [ ! -f \"$1\" ]; do sleep 0.05; done; head -c 262143 /dev/zero | tr '\\0' x", "x", gofile)
+		h.await(func() bool { return h.page("e1", 0, false).Text != "" }) // read while it runs: not its end
+		h.writeFile(gofile, "")
+		h.awaitEnd("e1")
+		const unread = "the log of exec e1 is not read yet"
+		eq(t, unread, h.why())
+		first := h.page("e1", 0, false)
+		eq(t, true, first.More)
+		pass(LogKept - time.Second)
+		eq(t, unread, h.why())
+		eq(t, false, h.page("e1", *first.Offset, false).More)
+		eq(t, "a log was read just now", h.why())
+		pass(LogSettle)
+		eq(t, "", h.why())
+
+		pass(HoldEvery)
+		h.start("e2", nil, "true")
+		h.awaitEnd("e2")
+		eq(t, "the log of exec e2 is not read yet", h.why())
+		pass(LogKept)
+		eq(t, "", h.why(), "a log nobody reads keeps it no longer")
+	})
+}
+
+func TestALeaseWhoseContainerIsToBeReplacedTakesNoCommandForHoldMaxAndNotWhileItGoes(t *testing.T) {
+	shells(t, func(t *testing.T, h *harness) {
+		pass := h.clocked()
+		starts := func(id string, want protocol.DockerStatus) {
+			t.Helper()
+			status(t, want, h.start(id, nil, "true"))
+		}
+		h.start("long", nil, "sleep", "300")
+		eq(t, "exec long runs in it", h.why())
+		starts("a", protocol.StatusRefused)
+		status(t, protocol.StatusOK, h.page("long", 0, false))
+		pass(HoldMax)
+		starts("b", protocol.StatusOK)
+		h.why()
+		starts("c", protocol.StatusOK) // no second hold yet
+		pass(HoldEvery - HoldMax)
+		h.why()
+		starts("d", protocol.StatusRefused)
+
+		h.cancel("long")
+		h.awaitEnd("b")
+		h.awaitEnd("c")
+		pass(LogKept)
+		went := false
+		eq(t, (*ShrinkWait)(nil), h.execs.WhenIdle(context.Background(), l1, "c1", func() {
+			went = true
+			starts("e", protocol.StatusRefused)
+		}))
+		eq(t, true, went)
+		starts("f", protocol.StatusOK)
 	})
 }

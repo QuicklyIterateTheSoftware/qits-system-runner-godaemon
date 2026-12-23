@@ -73,6 +73,18 @@ const (
 	LookValid = 5 * time.Second
 	// StartWait is how long a START waits for a smaller limit being set in its lease.
 	StartWait = 10 * time.Second
+	// HoldMax is how long a lease whose container is to be replaced takes no
+	// new command while the last ones end and their logs are read (qits-5044);
+	// when that was not enough it takes them again, until HoldEvery after the
+	// hold began. So one long command never keeps the others out for longer.
+	HoldMax   = time.Minute
+	HoldEvery = 10 * time.Minute
+	// LogKept is how long after a command's end its unread log keeps its
+	// container: qits-release tries a log no longer than that.
+	LogKept = 10 * time.Minute
+	// LogSettle is how long after a log was read its container goes at the
+	// earliest: the reader may ask once more, or a person read it first.
+	LogSettle = 5 * time.Second
 	// ShrinkMargin is what must stay free below a smaller limit (qits-4348).
 	ShrinkMargin = int64(32) << 20
 	// Marker is the variable START marks a command's processes with (qits-4348).
@@ -195,15 +207,55 @@ type Deps struct {
 }
 
 // limit keeps a START and a held shrink of one lease apart (qits-4348): a
-// START is counted, then holds the read lock until its command runs; a held
+// START holds the read lock until its command runs, and is counted; a held
 // shrink takes the write lock for its docker update alone, and only when no
-// START was counted since its look.
+// START was counted since its look. A START is counted as it ends, under its
+// lock: one under way during the look has the lock still, or is counted since
+// (qits-5044).
 type limit struct {
 	lock     sync.RWMutex
 	mu       sync.Mutex
 	starts   int64
 	timeouts int
 	notAfter time.Time
+	// the container's replacement (qits-5044): no START until held, nor while
+	// replacing; the next hold not before next. read: when a log was read last.
+	held, next, read time.Time
+	replacing        bool
+}
+
+// refuses reports whether the lease takes no command now, as its container is to be replaced.
+func (l *limit) refuses(now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.replacing || now.Before(l.held)
+}
+
+// hold begins a hold when one is due.
+func (l *limit) hold(now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if now.Before(l.next) {
+		return false
+	}
+	l.held, l.next = now.Add(HoldMax), now.Add(HoldEvery)
+	return true
+}
+
+// replace runs act with every START refused, and ends the hold.
+func (l *limit) replace(act func()) {
+	set := func(on bool) { l.mu.Lock(); l.replacing, l.held = on, time.Time{}; l.mu.Unlock() }
+	set(true)
+	defer set(false)
+	act()
+}
+
+func (l *limit) logRead(now time.Time) { l.mu.Lock(); l.read = now; l.mu.Unlock() }
+
+func (l *limit) settled(now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return !now.Before(l.read.Add(LogSettle))
 }
 
 func (l *limit) startsNow() int64 { l.mu.Lock(); defer l.mu.Unlock(); return l.starts }
@@ -243,9 +295,12 @@ type Execs struct {
 	log  *slog.Logger
 	look time.Duration
 
-	mu       sync.Mutex
-	secrets  map[string][]string
-	limits   map[string]*limit
+	mu      sync.Mutex
+	secrets map[string][]string
+	limits  map[string]*limit
+	// unread is the commands whose log was not read to its end since they
+	// ended, and when that was; zero: not known to have ended (qits-5044).
+	unread   map[string]time.Time
 	watchers map[string]context.CancelFunc
 	pids     map[string]int
 	closed   bool
@@ -279,7 +334,7 @@ func New(d Deps) *Execs {
 	if look <= 0 {
 		look = LookDeadline
 	}
-	return &Execs{d: d, log: log, look: look, secrets: map[string][]string{}, limits: map[string]*limit{}, watchers: map[string]context.CancelFunc{}, pids: map[string]int{}}
+	return &Execs{d: d, log: log, look: look, secrets: map[string][]string{}, limits: map[string]*limit{}, unread: map[string]time.Time{}, watchers: map[string]context.CancelFunc{}, pids: map[string]int{}}
 }
 
 func result(requestID string, status protocol.DockerStatus, detail string) protocol.ExecResult {
@@ -436,9 +491,12 @@ func (e *Execs) start(ctx context.Context, r protocol.Exec, entry protocol.Lease
 	command := []string{"sh", "-c", Start, "qits-exec", Inner, e.dir(execID), e.secretsDir(execID), e.d.Cgroup}
 	env := e.EnvOf(r, entry)
 	l := e.limitOf(r.LeaseID)
-	l.started()
 	locked := false
 	for until := time.Now().Add(StartWait); ; {
+		if l.refuses(e.d.Now()) {
+			// refused, not waited for: the lease's lane must go on reading logs
+			return *refused(r, "the container of lease "+r.LeaseID+" is about to be replaced; it takes commands again after that")
+		}
 		if locked = l.lock.TryRLock(); locked || !time.Now().Before(until) {
 			break
 		}
@@ -452,6 +510,12 @@ func (e *Execs) start(ctx context.Context, r protocol.Exec, entry protocol.Lease
 		e.log.Warn(fmt.Sprintf("system-runner starts exec %s in lease %s while its memory limit is still being set", execID, r.LeaseID))
 	}
 	ran := e.d.RunStdin(ctx, e.execArgv(container, true, command), StdinOf(env.Env, env.Unset, workdir, r.Argv, r.SecretFiles), e.d.Docker.Deadline)
+	if ran.OK() || ran.TimedOut { // timed out, the command may run
+		e.mu.Lock()
+		e.unread[key2(r.LeaseID, execID)] = time.Time{}
+		e.mu.Unlock()
+	}
+	l.started()
 	if locked {
 		l.lock.RUnlock()
 	}
@@ -530,6 +594,7 @@ func (e *Execs) watch(leaseID, execID, container string) {
 		}
 		for _, line := range ParseLines(stdout) {
 			if line.Report.ExecID == execID && line.Report.State != protocol.ExecStateRunning {
+				e.ended(leaseID, execID)
 				e.d.Exited(leaseID, line.Report)
 				return
 			}
@@ -560,6 +625,9 @@ func (e *Execs) states(ctx context.Context, r protocol.Exec, container string, i
 	}
 	reports := make([]protocol.ExecReport, 0, len(lines))
 	for _, l := range lines {
+		if l.Report.State != protocol.ExecStateRunning {
+			e.ended(r.LeaseID, l.Report.ExecID)
+		}
 		reports = append(reports, l.Report)
 	}
 	return protocol.ExecResult{RequestID: r.RequestID, Status: protocol.StatusOK, Execs: reports}
@@ -663,6 +731,7 @@ func (e *Execs) page(ctx context.Context, r protocol.Exec, entry protocol.LeaseE
 	execID := deref(r.ExecID)
 	e.mu.Lock()
 	own, held := e.secrets[key2(r.LeaseID, execID)]
+	ended := !e.unread[key2(r.LeaseID, execID)].IsZero()
 	e.mu.Unlock()
 	if !held && (r.SecretEnv == nil || *r.SecretEnv) {
 		return *refused(r, "the log of exec "+execID+" is withheld: it was started with a secret this runner no longer holds (it restarted), so it cannot be redacted")
@@ -710,6 +779,12 @@ func (e *Execs) page(ctx context.Context, r protocol.Exec, entry protocol.LeaseE
 		return failed(r, "the log page was not readable")
 	}
 	p := Cut(window, int(min(offset-from, int64(len(window)))), from, size, hide)
+	if ended && !p.More {
+		e.limitOf(r.LeaseID).logRead(e.d.Now())
+		e.mu.Lock()
+		delete(e.unread, key2(r.LeaseID, execID))
+		e.mu.Unlock()
+	}
 	return protocol.ExecResult{RequestID: r.RequestID, Status: protocol.StatusOK, Text: p.Text, Offset: &p.Next, More: p.More, Execs: []protocol.ExecReport{}}
 }
 
@@ -884,14 +959,55 @@ func (e *Execs) Set(leaseID string, look Look, set func()) *ShrinkWait {
 	return nil
 }
 
+// ended notes that a command is known to have ended: only a log read after that is its whole log.
+func (e *Execs) ended(leaseID, execID string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if at, ok := e.unread[key2(leaseID, execID)]; ok && at.IsZero() {
+		e.unread[key2(leaseID, execID)] = e.d.Now()
+	}
+}
+
+// unreadLog is a command of the lease whose log its container is still kept
+// for, "" when there is none. Only when no command runs in it.
+func (e *Execs) unreadLog(leaseID string) string {
+	now := e.d.Now()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for key, at := range e.unread {
+		lease, execID, _ := strings.Cut(key, "/")
+		if lease != leaseID {
+			continue
+		}
+		if at.IsZero() {
+			at = now
+			e.unread[key] = at
+		}
+		if now.Before(at.Add(LogKept)) {
+			return execID
+		}
+		delete(e.unread, key)
+	}
+	return ""
+}
+
 // WhenIdle runs act while no command runs in container and none starts in it,
-// else answers why not (qits-4734): ByWork when a command runs or starts, not
-// so when the look failed. A START that comes meanwhile waits, as for a held
-// shrink. Only this lease's limit is held, and only around act. Each look
-// after one that timed out has twice its time (LongerLooks).
+// and the logs of those that ended were read (qits-5044), else answers why not
+// (qits-4734): ByWork when it is for a command, not so when the look failed.
+// Then the lease takes no new command for HoldMax, as one that is often busy
+// would never be idle; nor does it during act. Only this lease's limit is
+// held, and only around act. Each look after one that timed out has twice its
+// time (LongerLooks).
 func (e *Execs) WhenIdle(ctx context.Context, leaseID, container string, act func()) *ShrinkWait {
 	l := e.limitOf(leaseID)
 	starts := l.startsNow()
+	busy := func(why string) *ShrinkWait {
+		if l.hold(e.d.Now()) {
+			e.log.Info(fmt.Sprintf("system-runner starts no command in lease %s for %d s at most, as its container is to be replaced: %s",
+				leaseID, int(HoldMax/time.Second), why))
+		}
+		return &ShrinkWait{Why: why, ByWork: true}
+	}
 	if l.backedOff(e.d.Now()) {
 		return &ShrinkWait{Why: "the last look into it timed out", Unanswered: true}
 	}
@@ -900,16 +1016,22 @@ func (e *Execs) WhenIdle(ctx context.Context, leaseID, container string, act fun
 		return &ShrinkWait{Why: "what runs in it could not be read: " + *f.unread, Unanswered: f.silent}
 	}
 	if len(f.runs) > 0 {
-		return &ShrinkWait{Why: "exec " + f.runs[0].id + " runs in it", ByWork: true}
+		return busy("exec " + f.runs[0].id + " runs in it")
 	}
 	if !l.lock.TryLock() {
-		return &ShrinkWait{Why: "a command starts in it", ByWork: true}
+		return busy("a command starts in it")
 	}
 	defer l.lock.Unlock()
 	if l.startsNow() != starts {
-		return &ShrinkWait{Why: "a command started in it", ByWork: true}
+		return busy("a command started in it")
 	}
-	act()
+	if id := e.unreadLog(leaseID); id != "" {
+		return busy("the log of exec " + id + " is not read yet")
+	}
+	if !l.settled(e.d.Now()) {
+		return busy("a log was read just now")
+	}
+	l.replace(act)
 	return nil
 }
 
@@ -1195,6 +1317,11 @@ func (e *Execs) Retain(running []string) {
 	for k := range e.secrets {
 		if !keep[lease(k)] {
 			delete(e.secrets, k)
+		}
+	}
+	for k := range e.unread {
+		if !keep[lease(k)] {
+			delete(e.unread, k)
 		}
 	}
 	for k := range e.limits {
