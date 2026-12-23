@@ -419,3 +419,38 @@ func TestADeletedRetireDecommissionsWithALiveContextAfterTheHostClosesTheSocket(
 		t.Fatalf("the decommission ran on an ended context: domain %v node %v", h.domain.decomErr, h.life.decomErr)
 	}
 }
+
+// A dial sent into a qits-system task that is going away gets no answer. It is
+// given up after DialTimeout, not HTTPTimeout, so the next dial reaches the new
+// task within seconds (localhost, 2026-12-23: 30 s on the old bound).
+func TestAHandshakeWithNoAnswerIsGivenUpAfterTheDialTimeout(t *testing.T) {
+	host := newFakeHost(t)
+	host.hangDials.Store(1)
+	began := time.Now()
+	h := startOn(t, host, func(s *settings.Settings) {
+		s.Timing.HTTPTimeout = 30 * time.Second
+		s.Timing.DialTimeout = 200 * time.Millisecond
+	})
+	c := h.host.accept()
+	if took := time.Since(began); took > 3*time.Second {
+		t.Fatalf("the second dial came after %s", took)
+	}
+	if d := h.host.dials.Load(); d < 2 {
+		t.Fatalf("%d dials, want the hung one and the next", d)
+	}
+	next[protocol.Hello](t, c)
+}
+
+func TestADialTimeoutAboveTheHttpTimeoutIsCappedByIt(t *testing.T) {
+	host := newFakeHost(t)
+	host.hangDials.Store(1)
+	began := time.Now()
+	h := startOn(t, host, func(s *settings.Settings) {
+		s.Timing.HTTPTimeout = 200 * time.Millisecond
+		s.Timing.DialTimeout = time.Minute
+	})
+	h.host.accept()
+	if took := time.Since(began); took > 3*time.Second {
+		t.Fatalf("the second dial came after %s", took)
+	}
+}

@@ -63,7 +63,8 @@ func TestTheDefaultsAreTheDocumentedOnes(t *testing.T) {
 		s.RolloverTimeout != 180*time.Second || !s.SelfUpdate || s.RegistrationToken != "" {
 		t.Fatalf("%+v", s)
 	}
-	if s.Timing != DefaultTiming() || s.Timing.Heartbeat != 10*time.Second || s.Timing.MaxBackoff != 30*time.Second {
+	if s.Timing != DefaultTiming() || s.Timing.Heartbeat != 10*time.Second || s.Timing.MaxBackoff != 30*time.Second ||
+		s.Timing.DialTimeout != 10*time.Second {
 		t.Fatalf("%+v", s.Timing)
 	}
 }

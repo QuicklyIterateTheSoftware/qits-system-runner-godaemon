@@ -88,10 +88,15 @@ func (e Env) get(name string) string {
 
 // Timing is the session's clocks. Java: RunnerSettings.Timing.
 type Timing struct {
-	Heartbeat       time.Duration
-	InitialBackoff  time.Duration
-	MaxBackoff      time.Duration
-	HTTPTimeout     time.Duration
+	Heartbeat      time.Duration
+	InitialBackoff time.Duration
+	MaxBackoff     time.Duration
+	HTTPTimeout    time.Duration
+	// DialTimeout bounds one socket handshake. It is shorter than HTTPTimeout
+	// because a dial sent into a qits-system task that is going away hangs
+	// rather than fails, and the next dial is the one that reaches the new task.
+	// Java (vert.x) has no such bound past its 60 s TCP connect.
+	DialTimeout     time.Duration
 	RefusalConfirm  time.Duration
 	RefusalAttempts int
 }
@@ -103,6 +108,7 @@ func DefaultTiming() Timing {
 		InitialBackoff:  500 * time.Millisecond,
 		MaxBackoff:      30 * time.Second,
 		HTTPTimeout:     30 * time.Second,
+		DialTimeout:     10 * time.Second,
 		RefusalConfirm:  300 * time.Second,
 		RefusalAttempts: 5,
 	}

@@ -262,7 +262,11 @@ func (r *Runtime) connect(ctx context.Context, client Credentials) (bool, error)
 		return false, err
 	}
 	r.refusals = 0
-	dialCtx, cancel := context.WithTimeout(ctx, r.o.Settings.Timing.HTTPTimeout)
+	dial := r.o.Settings.Timing.DialTimeout
+	if dial <= 0 || dial > r.o.Settings.Timing.HTTPTimeout {
+		dial = r.o.Settings.Timing.HTTPTimeout
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, dial)
 	conn, resp, err := websocket.Dial(dialCtx, WebsocketURL(client.SocketURL), &websocket.DialOptions{
 		HTTPClient: r.o.HTTP,
 		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + token}},
