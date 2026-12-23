@@ -29,6 +29,7 @@ type fakeHost struct {
 	tokenBody  atomic.Value
 	rejectWith atomic.Value // a websocket close to answer every dial with
 	dials      atomic.Int32
+	hangDials  atomic.Int32 // this many dials get no answer until the runner gives up
 }
 
 type hostConn struct {
@@ -54,6 +55,10 @@ func newFakeHost(t *testing.T) *fakeHost {
 	})
 	mux.HandleFunc("/socket", func(w http.ResponseWriter, r *http.Request) {
 		h.dials.Add(1)
+		if h.hangDials.Add(-1) >= 0 {
+			<-r.Context().Done()
+			return
+		}
 		c, err := websocket.Accept(w, r, nil)
 		if err != nil {
 			return
@@ -262,7 +267,12 @@ type harness struct {
 
 func start(t *testing.T, tweak func(*settings.Settings)) *harness {
 	t.Helper()
-	host := newFakeHost(t)
+	return startOn(t, newFakeHost(t), tweak)
+}
+
+// startOn is start against a host the test prepared before the first dial.
+func startOn(t *testing.T, host *fakeHost, tweak func(*settings.Settings)) *harness {
+	t.Helper()
 	s := settings.Settings{URL: host.srv.URL, RunnerID: "abc12345", RegistrationToken: "reg", StateDir: t.TempDir(),
 		Slots: 2, SelfUpdate: true, DockerTimeout: 10 * time.Second, Timing: settings.DefaultTiming()}
 	s.Timing.InitialBackoff = 10 * time.Millisecond
