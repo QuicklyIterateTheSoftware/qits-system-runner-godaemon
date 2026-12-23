@@ -372,7 +372,7 @@ func (r *Runtime) session(ctx context.Context, conn *websocket.Conn) {
 		if typ != websocket.MessageText {
 			continue
 		}
-		frame, derr := protocol.Decode(data)
+		frame, derr := readFrame(data)
 		if derr != nil {
 			if protocol.IsUnknownType(derr) {
 				r.log.Warn(identity.LogName + " dropped a frame it does not know: " + derr.Error())

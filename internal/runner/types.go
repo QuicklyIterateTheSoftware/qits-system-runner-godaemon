@@ -26,6 +26,15 @@ func IDs(ids []LeaseID) []string {
 	return out
 }
 
+// PartialEstate is an estate with leases the codec refuses (qits-4809). Each
+// has a stand-in in Leases without spec and image build: it is on this node
+// and not over. Unread is why the ones wanted RUNNING cannot be read: such a
+// lease is neither made, changed nor ended.
+type PartialEstate struct {
+	protocol.Estate
+	Unread map[LeaseID]string
+}
+
 // ErrNotConnected is what Send answers while no session is live: the frame is
 // dropped, as the Java drops a frame for a socket that went away.
 var ErrNotConnected = errors.New("not connected to qits-system")

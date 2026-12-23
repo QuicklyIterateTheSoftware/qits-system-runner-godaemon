@@ -667,11 +667,13 @@ func (e *Execs) page(ctx context.Context, r protocol.Exec, entry protocol.LeaseE
 	if !held && (r.SecretEnv == nil || *r.SecretEnv) {
 		return *refused(r, "the log of exec "+execID+" is withheld: it was started with a secret this runner no longer holds (it restarted), so it cannot be redacted")
 	}
+	if entry.Spec == nil {
+		// qits-4809: a lease whose spec this runner cannot read
+		return *refused(r, "the log of exec "+execID+" is withheld: this runner has no readable spec of its lease, so its secrets cannot be redacted")
+	}
 	var hide [][]byte
-	if entry.Spec != nil {
-		for _, s := range SecretsOf(entry.Spec.Env) {
-			hide = append(hide, []byte(s))
-		}
+	for _, s := range SecretsOf(entry.Spec.Env) {
+		hide = append(hide, []byte(s))
 	}
 	for _, s := range own {
 		hide = append(hide, []byte(s))

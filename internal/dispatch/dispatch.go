@@ -122,8 +122,11 @@ type Dispatcher struct {
 	estateSeq         uint64
 	estateThisSession bool
 	entries           map[runner.LeaseID]protocol.LeaseEntry
-	outcomes          map[runner.LeaseID]leases.Outcome
-	known             map[runner.LeaseID]bool
+	// unread is why the newest estate's leases that the codec refuses are
+	// unreadable (qits-4809): each has a stand-in in entries and is not converged.
+	unread   map[runner.LeaseID]string
+	outcomes map[runner.LeaseID]leases.Outcome
+	known    map[runner.LeaseID]bool
 	// settled is, per lease, the value of convergences when its last
 	// convergence ended: a look that began before it does not release its slot.
 	settled      map[runner.LeaseID]uint64
@@ -343,7 +346,9 @@ func (d *Dispatcher) OnSessionLost() {
 func (d *Dispatcher) OnFrame(ctx context.Context, f protocol.Frame, s runner.Session) {
 	switch m := f.(type) {
 	case protocol.Estate:
-		d.onEstate(m)
+		d.onEstate(m, nil)
+	case runner.PartialEstate:
+		d.onEstate(m.Estate, m.Unread)
 	case protocol.ProbeLogin:
 		d.a.SignIns.ScheduleProbe(0)
 	case protocol.HealthCheck:
@@ -520,8 +525,14 @@ func (d *Dispatcher) SuccessorNetworking(ctx context.Context) runner.SuccessorNe
 
 // --- the estate ---------------------------------------------------------------------------------
 
-func (d *Dispatcher) onEstate(e protocol.Estate) {
+func (d *Dispatcher) onEstate(e protocol.Estate, unread map[runner.LeaseID]string) {
 	d.mu.Lock()
+	for id, why := range unread {
+		if d.unread[id] != why { // once, not with every estate
+			d.log.Error(fmt.Sprintf("system-runner cannot read lease %s: %s; it makes no container for it and leaves one that runs as it is", id, why))
+		}
+	}
+	d.unread = unread
 	d.estateSeq++
 	seq := d.estateSeq
 	d.estate = &e
@@ -712,6 +723,12 @@ func (d *Dispatcher) kickOne(id runner.LeaseID) {
 	if d.decommissioning.Load() || d.closing.Load() {
 		return
 	}
+	d.mu.Lock()
+	_, unread := d.unread[id]
+	d.mu.Unlock()
+	if unread {
+		return
+	}
 	d.lanes.Coalesce(LeaseLane(id), "converge", func(ctx context.Context) { d.convergeLease(ctx, id) })
 }
 
@@ -726,6 +743,10 @@ func (d *Dispatcher) convergeLease(ctx context.Context, id runner.LeaseID) {
 		d.mu.Unlock()
 		d.log.Debug(fmt.Sprintf("system-runner leaves lease %s as it is until an estate comes on this connection", id))
 		return
+	}
+	if _, unread := d.unread[id]; unread {
+		d.mu.Unlock()
+		return // neither made nor ended (qits-4809); the look says what there is of it
 	}
 	entry, listed := d.entries[id]
 	images := d.ack.SlotImages
@@ -893,6 +914,9 @@ func (d *Dispatcher) pruneSettled(s runner.Session, began uint64) {
 // noEstateYet is why an exited container is STARTING before the first estate.
 const noEstateYet = "its container has exited; the estate is to say whether its lease is over"
 
+// unreadable is the detail of a lease whose entry the codec refuses (qits-4809).
+func unreadable(why string) *string { return protocol.Ptr("its runner cannot read it: " + why) }
+
 func (d *Dispatcher) inventoryOf(ctx context.Context, look listing) protocol.Inventory {
 	reports := d.a.Facts.Enrich(ctx, slices.Clone(look.Leases))
 	d.mu.Lock()
@@ -908,7 +932,13 @@ func (d *Dispatcher) inventoryOf(ctx context.Context, look listing) protocol.Inv
 			reports[i].State, reports[i].ExitCode, reports[i].OOMKilled = protocol.LeaseStarting, nil, nil
 			reports[i].Detail = protocol.Ptr(noEstateYet)
 		}
+		why, unread := d.unread[id]
 		switch {
+		case unread:
+			// what runs runs on and an exit is one; nobody starts one that is made and not started
+			if reports[i].State == protocol.LeaseStarting && !noEstate && !d.busy(id, look.began) {
+				reports[i].State, reports[i].Detail = protocol.LeaseFailed, unreadable(why)
+			}
 		case ok && o.Failed:
 			reports[i].State = protocol.LeaseFailed
 			reports[i].Detail = o.Detail
@@ -925,8 +955,12 @@ func (d *Dispatcher) inventoryOf(ctx context.Context, look listing) protocol.Inv
 		}
 		o, converged := d.outcomes[id]
 		r := protocol.LeaseReport{LeaseID: string(id), SpecHash: entry.SpecHash}
+		why, unread := d.unread[id]
 		switch {
-		case converged && o.Failed:
+		case unread && !d.busy(id, look.began):
+			// FAILED ends the wait for it at any version of qits-system
+			r.State, r.Detail = protocol.LeaseFailed, unreadable(why)
+		case !unread && converged && o.Failed:
 			r.State, r.Detail = protocol.LeaseFailed, o.Detail
 		case entry.Desired == protocol.DesiredRunning:
 			r.State, r.Detail = protocol.LeaseStarting, d.startingWhy(id, look.began, noContainer)
