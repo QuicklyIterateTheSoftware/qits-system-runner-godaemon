@@ -62,7 +62,7 @@ qits.wohlben.eu/qits-network-access-golden-masters v0.20261222.185546 h1:IjgQDOq
 qits.wohlben.eu/qits-network-access-golden-masters v0.20261222.185546/go.mod h1:x4itoPsEppv+dmsUIDyAVuxvY88gkwECWx1mVjmyuWU=
 qits.wohlben.eu/qits-observability-golden-masters v0.20261224.115438 h1:TL1qArYwRfT6peTB1/QFESXAEPsgvDb26VqZd8+Tx9k=
 qits.wohlben.eu/qits-observability-golden-masters v0.20261224.115438/go.mod h1:JoJ9jN8HrWY62wXXdi5aqKNs76J8MswrHYJFu7oh/Qo=
-qits.wohlben.eu/qits-system-golden-masters v0.20261224.114408 h1:J8svrZJUz3W6n7Uv/pkPtaCCUhqIlGFPosADXONkvwY=
-qits.wohlben.eu/qits-system-golden-masters v0.20261224.114408/go.mod h1:OwHtCpguTY0POF1QxZp+uCFvVXN5nEK4BBrxcI0YY20=
-qits.wohlben.eu/qits-system-golib v0.20261224.144120 h1:6jWZcskFhOPngBaoJsAUPF6YDoZ6yiCUXZGEvaU/BuE=
-qits.wohlben.eu/qits-system-golib v0.20261224.144120/go.mod h1:PagMHmAWrgoxjWuTq+zOgwlhDMM2bwuxeeYFeEAH2IE=
+qits.wohlben.eu/qits-system-golden-masters v0.20261224.145517 h1:PHyF8fEBIXPt+xONjXNsZZdYAQZYljHzg8YeVQgJQi8=
+qits.wohlben.eu/qits-system-golden-masters v0.20261224.145517/go.mod h1:OwHtCpguTY0POF1QxZp+uCFvVXN5nEK4BBrxcI0YY20=
+qits.wohlben.eu/qits-system-golib v0.20261224.150255 h1:pO2R3m3NDv31/GbaZ4KXOb/yRj4/x+5un1dKf3eO4qg=
+qits.wohlben.eu/qits-system-golib v0.20261224.150255/go.mod h1:FgiWHHhriwbTlqkOfDY9d38AiVxJ3kXCMnqcya9WZ+I=
