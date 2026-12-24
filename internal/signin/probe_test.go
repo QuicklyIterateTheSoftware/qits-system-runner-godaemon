@@ -48,17 +48,18 @@ func (f *probeFixture) claudeSays(code int, out string) {
 	f.answerFor("run", "status", code, out+"\n", "")
 }
 func (f *probeFixture) kimiExits(code int) { f.answerFor("run", KimiCheck, code, "", "") }
+func (f *probeFixture) agyExits(code int)  { f.answerFor("run", AgyCheck, code, "", "") }
 
-func login(claude, kimi protocol.LoginPresence, volume string) protocol.LoginState {
+func login(claude, kimi, agy protocol.LoginPresence, volume string) protocol.LoginState {
 	checked := probeChecked
-	return protocol.LoginState{Claude: claude, Kimi: kimi, CheckedAt: &checked, Volume: &volume}
+	return protocol.LoginState{Claude: claude, Kimi: kimi, Agy: agy, CheckedAt: &checked, Volume: &volume}
 }
 
 func sameState(t *testing.T, want, got protocol.LoginState) {
 	t.Helper()
 	if !reflect.DeepEqual(want, got) {
-		t.Fatalf("want %v %v %v %v, got %v %v %v %v", want.Claude, want.Kimi, *want.CheckedAt, *want.Volume,
-			got.Claude, got.Kimi, deref(got.CheckedAt), deref(got.Volume))
+		t.Fatalf("want %v %v %v %v %v, got %v %v %v %v %v", want.Claude, want.Kimi, want.Agy, *want.CheckedAt, *want.Volume,
+			got.Claude, got.Kimi, got.Agy, deref(got.CheckedAt), deref(got.Volume))
 	}
 }
 
@@ -73,9 +74,10 @@ func TestTheProbesRunTheProbeImageAgainstTheCredentialVolumeExactly(t *testing.T
 	f := newProbe(t, settings.ExternalVolumes{})
 	f.claudeSays(0, `{"loggedIn": true}`)
 	f.kimiExits(0)
+	f.agyExits(0)
 	f.probe(testImage)
 	runs := f.runs()
-	if len(runs) != 3 {
+	if len(runs) != 4 {
 		t.Fatalf("%q", runs)
 	}
 	eqStrings(t, "claude", []string{"run", "--rm", "--name", probeBox, "--label", owner, "--user", "1000",
@@ -87,6 +89,9 @@ func TestTheProbesRunTheProbeImageAgainstTheCredentialVolumeExactly(t *testing.T
 	eqStrings(t, "kimi", []string{"run", "--rm", "--name", probeBox, "--label", owner, "--user", "1000",
 		"--entrypoint", "bash", "-v", dotClaude + ":/claude-home", "-e", "KIMI_CODE_HOME=/claude-home/.kimi-code",
 		testImage, "-c", `test -f "$KIMI_CODE_HOME/credentials" || test -f "$KIMI_CODE_HOME/credentials/kimi-code.json"`}, runs[2])
+	eqStrings(t, "agy", []string{"run", "--rm", "--name", probeBox, "--label", owner, "--user", "1000",
+		"--entrypoint", "bash", "-v", dotClaude + ":/claude-home", "-e", "HOME=/claude-home",
+		testImage, "-c", `test -f "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"`}, runs[3])
 	if got := f.fake.Volumes()[dotClaude]; !reflect.DeepEqual(got, map[string]string{"qits.system.runner": "r1"}) {
 		t.Fatalf("the credential volume is made labelled before a probe mounts it: %v", got)
 	}
@@ -99,21 +104,24 @@ func TestLoggedInIsPresentAndCarriesTheVolume(t *testing.T) {
 	f := newProbe(t, settings.ExternalVolumes{})
 	f.claudeSays(0, `{"loggedIn": true, "authMethod": "claude.ai"}`)
 	f.kimiExits(0)
-	sameState(t, login(protocol.LoginPresent, protocol.LoginPresent, dotClaude), f.probe(testImage))
+	f.agyExits(0)
+	sameState(t, login(protocol.LoginPresent, protocol.LoginPresent, protocol.LoginPresent, dotClaude), f.probe(testImage))
 }
 
 func TestLoggedInFalseIsAbsentWhateverTheExitCodeAndNoKimiCredentialIsAbsent(t *testing.T) {
 	f := newProbe(t, settings.ExternalVolumes{})
 	f.claudeSays(1, "{\n  \"loggedIn\": false\n}")
 	f.kimiExits(1)
-	sameState(t, login(protocol.LoginAbsent, protocol.LoginAbsent, dotClaude), f.probe(testImage))
+	f.agyExits(1)
+	sameState(t, login(protocol.LoginAbsent, protocol.LoginAbsent, protocol.LoginAbsent, dotClaude), f.probe(testImage))
 }
 
 func TestARunThatNeverReachedTheCliIsUnknownNotAbsent(t *testing.T) {
 	f := newProbe(t, settings.ExternalVolumes{})
 	f.answerFor("run", "status", 125, "", "docker: Error response from daemon: no space left")
 	f.answerFor("run", KimiCheck, 127, "", `exec: "bash": not found`)
-	sameState(t, login(protocol.LoginUnknown, protocol.LoginUnknown, dotClaude), f.probe(testImage))
+	f.answerFor("run", AgyCheck, 127, "", `exec: "bash": not found`)
+	sameState(t, login(protocol.LoginUnknown, protocol.LoginUnknown, protocol.LoginUnknown, dotClaude), f.probe(testImage))
 }
 
 func TestAnAbsentProbeImageIsPulledFirstAndThenProbed(t *testing.T) {
@@ -121,10 +129,11 @@ func TestAnAbsentProbeImageIsPulledFirstAndThenProbed(t *testing.T) {
 	f.answerFor("image-inspect", testImage, 1, "", "Error: No such image: "+testImage)
 	f.claudeSays(0, `{"loggedIn": true}`)
 	f.kimiExits(1)
-	sameState(t, login(protocol.LoginPresent, protocol.LoginAbsent, dotClaude), f.probe(testImage))
+	f.agyExits(0)
+	sameState(t, login(protocol.LoginPresent, protocol.LoginAbsent, protocol.LoginPresent, dotClaude), f.probe(testImage))
 	eqStrings(t, "pulled", []string{testImage}, f.pulled)
-	if len(f.runs()) != 3 {
-		t.Fatal("claude, its first-run keys, kimi")
+	if len(f.runs()) != 4 {
+		t.Fatal("claude, its first-run keys, kimi, agy")
 	}
 }
 
@@ -132,8 +141,8 @@ func TestAPullThatFailsOrNoProbeImageIsUnknownAndRunsNothing(t *testing.T) {
 	f := newProbe(t, settings.ExternalVolumes{})
 	f.answerFor("image-inspect", testImage, 1, "", "Error: No such image: "+testImage)
 	refused := func(context.Context, string) string { return "unauthorized" }
-	sameState(t, login(protocol.LoginUnknown, protocol.LoginUnknown, dotClaude), f.p.Probe(context.Background(), testImage, refused))
-	sameState(t, login(protocol.LoginUnknown, protocol.LoginUnknown, dotClaude), f.probe(""))
+	sameState(t, login(protocol.LoginUnknown, protocol.LoginUnknown, protocol.LoginUnknown, dotClaude), f.p.Probe(context.Background(), testImage, refused))
+	sameState(t, login(protocol.LoginUnknown, protocol.LoginUnknown, protocol.LoginUnknown, dotClaude), f.probe(""))
 	if len(f.runs()) != 0 {
 		t.Fatalf("%q", f.fake.Joined())
 	}
@@ -146,8 +155,9 @@ func TestAnExternalCredentialVolumeIsMountedAndNamedAndNeverCreated(t *testing.T
 	f.answerFor("volume-inspect", "qits_shared_dot_claude", 0, "qits_shared_dot_claude\n", "")
 	f.claudeSays(0, `{"loggedIn": true}`)
 	f.kimiExits(0)
+	f.agyExits(0)
 	state := f.probe(testImage)
-	if *state.Volume != "qits_shared_dot_claude" || state.Claude != protocol.LoginPresent {
+	if *state.Volume != "qits_shared_dot_claude" || state.Claude != protocol.LoginPresent || state.Agy != protocol.LoginPresent {
 		t.Fatal(state)
 	}
 	if !contains(f.runs()[0], "qits_shared_dot_claude:/claude-home") {
@@ -157,17 +167,18 @@ func TestAnExternalCredentialVolumeIsMountedAndNamedAndNeverCreated(t *testing.T
 		t.Fatal("never created")
 	}
 	f.answerFor("volume-inspect", "qits_shared_dot_claude", 1, "", "Error: No such volume")
-	sameState(t, login(protocol.LoginUnknown, protocol.LoginUnknown, "qits_shared_dot_claude"), f.probe(testImage))
+	sameState(t, login(protocol.LoginUnknown, protocol.LoginUnknown, protocol.LoginUnknown, "qits_shared_dot_claude"), f.probe(testImage))
 }
 
 func TestALoginWithoutItsFirstRunKeysHasThemMergedInAndIsPresentOnceTheyAre(t *testing.T) {
 	f := newProbe(t, settings.ExternalVolumes{})
 	f.claudeSays(0, `{"loggedIn": true}`)
 	f.kimiExits(0)
+	f.agyExits(0)
 	f.answerFor("run", "check", 1, "", "")
 	f.answerFor("run", "apply", 0, "", "")
-	sameState(t, login(protocol.LoginPresent, protocol.LoginPresent, dotClaude), f.probe(testImage))
-	eqStrings(t, "runs", []string{"status", "check", "apply", KimiCheck}, f.lastArgs())
+	sameState(t, login(protocol.LoginPresent, protocol.LoginPresent, protocol.LoginPresent, dotClaude), f.probe(testImage))
+	eqStrings(t, "runs", []string{"status", "check", "apply", KimiCheck, AgyCheck}, f.lastArgs())
 }
 
 func TestALoginWhoseKeysCannotBeWrittenIsAbsentAndADockerFaultThereIsUnknown(t *testing.T) {
@@ -190,10 +201,11 @@ func TestASignedOutCliHasItsKeysMergedInAndStillReadsAbsentWhateverTheMergeDid(t
 	f := newProbe(t, settings.ExternalVolumes{})
 	f.claudeSays(1, `{"loggedIn": false}`)
 	f.kimiExits(1)
+	f.agyExits(1)
 	f.answerFor("run", "check", 1, "", "")
 	f.answerFor("run", "apply", 0, "", "")
-	sameState(t, login(protocol.LoginAbsent, protocol.LoginAbsent, dotClaude), f.probe(testImage))
-	eqStrings(t, "runs", []string{"status", "check", "apply", KimiCheck}, f.lastArgs())
+	sameState(t, login(protocol.LoginAbsent, protocol.LoginAbsent, protocol.LoginAbsent, dotClaude), f.probe(testImage))
+	eqStrings(t, "runs", []string{"status", "check", "apply", KimiCheck, AgyCheck}, f.lastArgs())
 	f.answerFor("run", "apply", 125, "", "docker: Error response from daemon: no space left")
 	if got := f.probe(testImage).Claude; got != protocol.LoginAbsent {
 		t.Fatal("a failed merge never turns a signed-out CLI into UNKNOWN")
@@ -204,8 +216,9 @@ func TestACliThatNeverAnsweredHasNoKeysWritten(t *testing.T) {
 	f := newProbe(t, settings.ExternalVolumes{})
 	f.answerFor("run", "status", 125, "", "docker: Error response from daemon: no space left")
 	f.kimiExits(1)
+	f.agyExits(1)
 	f.probe(testImage)
-	eqStrings(t, "runs", []string{"status", KimiCheck}, f.lastArgs())
+	eqStrings(t, "runs", []string{"status", KimiCheck, AgyCheck}, f.lastArgs())
 }
 
 // --- the login held by qits-egress (qits-2665) --------------------------------------------------
@@ -220,7 +233,8 @@ func TestWithThePlaceholderOnTheVolumeAHeldLoginWithNoRefreshErrorIsPresent(t *t
 	f := newProbeHandingOver(t, door)
 	f.answerFor("run", "read", 0, readOutput(placeholderLogin), "")
 	f.kimiExits(0)
-	sameState(t, login(protocol.LoginPresent, protocol.LoginPresent, dotClaude), f.probe(testImage))
+	f.agyExits(0)
+	sameState(t, login(protocol.LoginPresent, protocol.LoginPresent, protocol.LoginPresent, dotClaude), f.probe(testImage))
 	if door.gets != 1 || len(door.puts) != 0 {
 		t.Fatal("a placeholder is never handed over", door.gets, len(door.puts))
 	}
@@ -267,7 +281,7 @@ func TestARealLoginIsHandedOverOnTheProbeTickAndThenReadsQitsEgresssState(t *tes
 		t.Fatal(got)
 	}
 	eqStrings(t, "modes", []string{"adopt"}, door.modes())
-	eqStrings(t, "runs", []string{"read", "read", "write", "check", KimiCheck}, f.lastArgs())
+	eqStrings(t, "runs", []string{"read", "read", "write", "check", KimiCheck, AgyCheck}, f.lastArgs())
 }
 
 func TestALoginTheGuardHoldsBackIsStillProbedWithAuthStatus(t *testing.T) {
@@ -283,7 +297,7 @@ func TestALoginTheGuardHoldsBackIsStillProbedWithAuthStatus(t *testing.T) {
 	if len(door.puts) != 0 || door.gets != 0 {
 		t.Fatal(door.puts, door.gets)
 	}
-	eqStrings(t, "runs", []string{"read", "status", "check", KimiCheck}, f.lastArgs())
+	eqStrings(t, "runs", []string{"read", "status", "check", KimiCheck, AgyCheck}, f.lastArgs())
 }
 
 func TestTheReadingsAreTheWorkspacesRunners(t *testing.T) {
@@ -301,6 +315,10 @@ func TestTheReadingsAreTheWorkspacesRunners(t *testing.T) {
 		{Claude(r(0, `{"loggedIn":true}`, true)), protocol.LoginUnknown},
 		{Kimi(r(126, "", false)), protocol.LoginUnknown},
 		{Kimi(r(-1, "", false)), protocol.LoginUnknown},
+		{Agy(r(0, "", false)), protocol.LoginPresent},
+		{Agy(r(1, "", false)), protocol.LoginAbsent},
+		{Agy(r(125, "", false)), protocol.LoginUnknown},
+		{Agy(r(0, "", true)), protocol.LoginUnknown},
 	} {
 		if c.got != c.want {
 			t.Errorf("want %s, got %s", c.want, c.got)

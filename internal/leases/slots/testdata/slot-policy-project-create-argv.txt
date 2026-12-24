@@ -57,6 +57,8 @@ type=volume,source=qits-system-runner-sessions-0b7c1f0e-3f54-4f0e-9a55-0d5c2f6c9
 --mount
 type=volume,source=qits-system-runner-sessions-0b7c1f0e-3f54-4f0e-9a55-0d5c2f6c9e11-1a2b3c4d,target=/claude-home/.kimi-code/logs,volume-subpath=.kimi-code/logs
 --mount
+type=volume,source=qits-system-runner-sessions-0b7c1f0e-3f54-4f0e-9a55-0d5c2f6c9e11-1a2b3c4d,target=/claude-home/.gemini/antigravity-cli/brain,volume-subpath=.gemini/antigravity-cli/brain
+--mount
 type=volume,source=qits-system-runner-sessions-0b7c1f0e-3f54-4f0e-9a55-0d5c2f6c9e11-1a2b3c4d,target=/claude-home/.cache/claude-cli-nodejs,volume-subpath=.cache/claude-cli-nodejs
 --mount
 type=volume,source=qits-system-runner-sessions-0b7c1f0e-3f54-4f0e-9a55-0d5c2f6c9e11-1a2b3c4d,target=/claude-home/.claude/history.jsonl,volume-subpath=.claude/history.jsonl

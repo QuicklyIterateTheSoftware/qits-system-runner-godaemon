@@ -22,10 +22,11 @@ import (
 const (
 	HarnessClaude = "claude"
 	HarnessKimi   = "kimi"
+	HarnessAgy    = "agy"
 )
 
 // Harnesses is every harness, in teardown order.
-var Harnesses = []string{HarnessClaude, HarnessKimi}
+var Harnesses = []string{HarnessClaude, HarnessKimi, HarnessAgy}
 
 // Timing is the area's clocks. Java: SystemRunnerDomain.Timing's login
 // clocks and SignIns.DEADLINE.
@@ -269,10 +270,10 @@ func (a *Area) probeLogin() {
 		a.log.Debug("system-runner could not send its loginState: " + err.Error())
 	}
 	next := a.timing.LoginAbsentEvery
-	if state.Claude == protocol.LoginPresent && state.Kimi == protocol.LoginPresent {
+	if state.Claude == protocol.LoginPresent && state.Kimi == protocol.LoginPresent && state.Agy == protocol.LoginPresent {
 		next = a.timing.LoginPresentEvery
 	}
-	if (state.Claude == protocol.LoginUnknown || state.Kimi == protocol.LoginUnknown) &&
+	if (state.Claude == protocol.LoginUnknown || state.Kimi == protocol.LoginUnknown || state.Agy == protocol.LoginUnknown) &&
 		a.timing.LoginUnknownEvery > 0 && a.timing.LoginUnknownEvery < next {
 		next = a.timing.LoginUnknownEvery
 	}
@@ -299,10 +300,10 @@ func (a *Area) Checks() []runner.HealthCheck {
 func LoginCheck(last *protocol.LoginState) runner.CheckResult {
 	if last == nil {
 		return runner.CheckResult{OK: true, Detail: "the login has not been probed yet",
-			Data: map[string]any{"claude": nil, "kimi": nil, "checkedAt": nil, "volume": nil}}
+			Data: map[string]any{"claude": nil, "kimi": nil, "agy": nil, "checkedAt": nil, "volume": nil}}
 	}
 	data := map[string]any{"claude": string(presence(last.Claude)), "kimi": string(presence(last.Kimi)),
-		"checkedAt": nil, "volume": nil}
+		"agy": string(presence(last.Agy)), "checkedAt": nil, "volume": nil}
 	checkedAt, volume := "null", "null"
 	if last.CheckedAt != nil {
 		data["checkedAt"], checkedAt = *last.CheckedAt, *last.CheckedAt
@@ -311,7 +312,8 @@ func LoginCheck(last *protocol.LoginState) runner.CheckResult {
 		data["volume"], volume = *last.Volume, *last.Volume
 	}
 	return runner.CheckResult{OK: true, Data: data,
-		Detail: "claude " + string(presence(last.Claude)) + ", kimi " + string(presence(last.Kimi)) + " on " + volume + " at " + checkedAt}
+		Detail: "claude " + string(presence(last.Claude)) + ", kimi " + string(presence(last.Kimi)) +
+			", agy " + string(presence(last.Agy)) + " on " + volume + " at " + checkedAt}
 }
 
 func presence(p protocol.LoginPresence) protocol.LoginPresence {
@@ -420,6 +422,12 @@ func (a *Area) Stop() {
 //     KIMI_CODE_HOME=/claude-home/.kimi-code and login; its url and user code
 //     are AWAITING_BROWSER. It never asks whether it is logged in, so renew
 //     changes nothing for it.
+//   - Antigravity CLI (agy): checks the OAuth token file first as the probe
+//     asks it (unless renew is set; already logged in is SUCCEEDED at once),
+//     else STARTING, then docker run --rm --name <sign-in-agy> -i --user 1000
+//     --entrypoint agy -v <credential>:/claude-home -e HOME=/claude-home
+//     <image> login --no-browser; the Google OAuth url it prints is
+//     AWAITING_CODE, and the signInCode's code goes to its stdin.
 //
 // Exit 0 is SUCCEEDED (after Claude Code's first-run keys are merged), then
 // the login probe runs. Any other exit is FAILED with the last line the CLI
@@ -547,9 +555,12 @@ func (a *Area) SignInArgv(harness, image string) ([]string, error) {
 	}
 	run := docker.HostRunRemovedSpec(image).Name(name).Interactive().User(ProbeUser).Entrypoint(harness).
 		Volume(a.home(harness) + ":" + ClaudeHome)
-	if harness == HarnessClaude {
+	switch harness {
+	case HarnessClaude:
 		run.Env("HOME", ClaudeHome).Env("CLAUDE_CONFIG_DIR", ClaudeConfigDir).Args("auth", "login")
-	} else {
+	case HarnessAgy:
+		run.Env("HOME", ClaudeHome).Args("login", "--no-browser")
+	default:
 		run.Env("KIMI_CODE_HOME", KimiHome).Args("login")
 	}
 	return a.docker.Argv.HostRun(run.Build())
@@ -596,6 +607,10 @@ func (at *attempt) run() {
 		return
 	}
 	if at.harness == HarnessClaude && !at.renew && a.probe.ClaudeState(ctx, at.image, false) == protocol.LoginPresent {
+		at.succeed("already signed in")
+		return
+	}
+	if at.harness == HarnessAgy && !at.renew && a.probe.AgyState(ctx, at.image) == protocol.LoginPresent {
 		at.succeed("already signed in")
 		return
 	}
@@ -675,14 +690,22 @@ func (at *attempt) output(chunk string) {
 	at.mu.Lock()
 	at.transcript.Append(chunk)
 	if at.state == protocol.SignInStarting {
-		if at.harness == HarnessClaude {
+		switch at.harness {
+		case HarnessClaude:
 			if url, ok := at.transcript.ClaudeURL(); ok {
 				at.url = &url
 				at.state = protocol.SignInAwaitingCode
 				p := at.progress("")
 				awaiting = &p
 			}
-		} else {
+		case HarnessAgy:
+			if url, ok := at.transcript.AgyURL(); ok {
+				at.url = &url
+				at.state = protocol.SignInAwaitingCode
+				p := at.progress("")
+				awaiting = &p
+			}
+		default:
 			url, okURL := at.transcript.KimiURL()
 			code, okCode := at.transcript.KimiUserCode()
 			if okURL && okCode {

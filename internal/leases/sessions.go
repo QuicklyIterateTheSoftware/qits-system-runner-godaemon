@@ -44,13 +44,19 @@ for root in ` + slots.ClaudeHome + ` ` + names.WorkspaceTarget + `; do
 done
 `
 
-// sessionEntries is the script's arguments: each parent directory once, then
-// every entry of slots.SessionFiles.
+// sessionEntries is the script's arguments: each ancestor directory once
+// (outermost first), then every entry of slots.SessionFiles.
 func sessionEntries() []string {
 	var parents, entries []string
 	for _, f := range slots.SessionFiles {
-		if parent := path.Dir(f.Path) + "/"; !slices.Contains(parents, parent) {
-			parents = append(parents, parent)
+		var chain []string
+		for dir := path.Dir(f.Path); dir != "." && dir != "/"; dir = path.Dir(dir) {
+			chain = append(chain, dir+"/")
+		}
+		for i := len(chain) - 1; i >= 0; i-- {
+			if !slices.Contains(parents, chain[i]) {
+				parents = append(parents, chain[i])
+			}
 		}
 		if f.File {
 			entries = append(entries, f.Path)

@@ -14,6 +14,7 @@ const (
 		"&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback" +
 		"&scope=org%3Acreate_api_key+user%3Aprofile&code_challenge=x-Y_z&state=AbC123"
 	transcriptKimiURL = "https://www.kimi.com/code/authorize_device?user_code=ABCD-1234"
+	transcriptAgyURL  = "https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=884354&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&state=AbC123"
 )
 
 func wantFound(t *testing.T, what, want string, got string, ok bool) {
@@ -78,6 +79,20 @@ func TestKimisURLAndUserCodeAreReadFromItsDeviceLogin(t *testing.T) {
 	c, ok = tr.KimiUserCode()
 	wantFound(t, "the printed code wins", "WXYZ-9876", c, ok)
 	if got := tr.LastLine(); got != "Waiting for authorization to complete..." {
+		t.Fatalf("last line %q", got)
+	}
+}
+
+func TestAgysURLIsReadFromItsGoogleOAuthLogin(t *testing.T) {
+	var tr Transcript
+	tr.Append("Open this URL in a browser to sign in with Google:\n\n  " + transcriptAgyURL[:50])
+	u, ok := tr.AgyURL()
+	wantFound(t, "half a url is never relayed", "", u, ok)
+	tr.Append(transcriptAgyURL[50:] + "\n\nPaste the authorization code (or full callback URL) and press Enter:\n")
+	u, ok = tr.AgyURL()
+	wantFound(t, "the url", transcriptAgyURL, u, ok)
+	tr.Append("Error: token exchange failed: oauth2: \"invalid_grant\"\n")
+	if got := tr.LastLine(); got != "Error: token exchange failed: oauth2: \"invalid_grant\"" {
 		t.Fatalf("last line %q", got)
 	}
 }

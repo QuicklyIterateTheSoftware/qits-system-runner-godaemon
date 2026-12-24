@@ -52,10 +52,10 @@ func TestALeaseWithAProjectMountsItsSessionVolumeOverTheSharedFiles(t *testing.T
 		"--label", "qits.system.runner=r1", "--network", "none", "--user", "1000", "--entrypoint", "/bin/sh",
 		"-v", dotClaude + ":/claude-home", "-v", sessions + ":/workspace", wsImage,
 		"-c", SessionFilesScript, "qits-session-files"},
-		".claude/", ".kimi-code/", ".cache/", ".claude/projects/", ".claude/file-history/", ".claude/paste-cache/",
+		".claude/", ".kimi-code/", ".gemini/", ".gemini/antigravity-cli/", ".cache/", ".claude/projects/", ".claude/file-history/", ".claude/paste-cache/",
 		".claude/sessions/", ".claude/session-env/", ".claude/shell-snapshots/", ".claude/plans/", ".claude/debug/",
 		".claude/todos/", ".claude/tasks/", ".claude/telemetry/", ".kimi-code/sessions/", ".kimi-code/logs/",
-		".cache/claude-cli-nodejs/", ".claude/history.jsonl"), helper[0])
+		".gemini/antigravity-cli/brain/", ".cache/claude-cli-nodejs/", ".claude/history.jsonl"), helper[0])
 
 	create := fx.runsOf(lease(l1))
 	eq(t, 1, len(create))

@@ -32,6 +32,8 @@ const (
 	KimiHome = ClaudeHome + "/.kimi-code"
 	// KimiCheck is AgentAuthStatus's Kimi check, word for word: either credential layout.
 	KimiCheck = `test -f "$KIMI_CODE_HOME/credentials" || test -f "$KIMI_CODE_HOME/credentials/kimi-code.json"`
+	// AgyCheck is Antigravity CLI's login check: signed in iff the OAuth token file exists.
+	AgyCheck = `test -f "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"`
 )
 
 // Pull is the runner's pull of an image under its registry login: "" on success, else docker's words.
@@ -48,7 +50,9 @@ type Pull func(ctx context.Context, image string) string
 //     signed-out CLI has them merged in as well and reads ABSENT whatever the
 //     merge did. Before it, the hand-over (HandOver, qits-2665): while the
 //     volume holds the placeholder, qits-egress's state is the login's;
-//   - Kimi Code: the credential file's presence under /claude-home/.kimi-code.
+//   - Kimi Code: the credential file's presence under /claude-home/.kimi-code;
+//   - Antigravity CLI (agy): the OAuth token file's presence under
+//     /claude-home/.gemini/antigravity-cli/antigravity-oauth-token.
 //
 // Nothing a probe prints is logged, kept or sent beyond the one presence each.
 // A probe that could not run is UNKNOWN, never ABSENT: an operator told "not
@@ -114,8 +118,9 @@ func (p *Probe) Probe(ctx context.Context, image string, pull Pull) protocol.Log
 		p.seedFirstRunKeys(ctx, image)
 	}
 	kimi := Kimi(p.runProbe(ctx, p.kimiSpec, image))
-	p.log.Info(fmt.Sprintf("system-runner's login probe on %s: claude %s, kimi %s", volume, claude, kimi))
-	return protocol.LoginState{Claude: claude, Kimi: kimi, CheckedAt: &checkedAt, Volume: &volume}
+	agy := Agy(p.runProbe(ctx, p.agySpec, image))
+	p.log.Info(fmt.Sprintf("system-runner's login probe on %s: claude %s, kimi %s, agy %s", volume, claude, kimi, agy))
+	return protocol.LoginState{Claude: claude, Kimi: kimi, Agy: agy, CheckedAt: &checkedAt, Volume: &volume}
 }
 
 // Prepare is why nothing can run against the credential volume with image: no
@@ -163,6 +168,13 @@ func (p *Probe) ClaudeState(ctx context.Context, image string, handOver bool) pr
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.claudeState(ctx, image, handOver)
+}
+
+// AgyState is Antigravity CLI's login on the credential volume.
+func (p *Probe) AgyState(ctx context.Context, image string) protocol.LoginPresence {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return Agy(p.runProbe(ctx, p.agySpec, image))
 }
 
 func (p *Probe) claudeState(ctx context.Context, image string, handOver bool) protocol.LoginPresence {
@@ -237,6 +249,19 @@ func (p *Probe) kimiSpec(image string) (docker.HostRunSpec, error) {
 		Build(), nil
 }
 
+// agySpec is docker run --rm --name <login-probe>-<suffix> --label <owner>
+// --user 1000 --entrypoint bash -v <credential>:/claude-home -e
+// HOME=/claude-home <image> -c <AgyCheck>.
+func (p *Probe) agySpec(image string) (docker.HostRunSpec, error) {
+	return p.helpers.Removed(image, p.helpers.Name(p.names.LoginProbe())).
+		User(ProbeUser).
+		Entrypoint("bash").
+		Volume(p.volumes.Credential()+":"+ClaudeHome).
+		Env("HOME", ClaudeHome).
+		Args("-c", AgyCheck).
+		Build(), nil
+}
+
 // Claude is the workspaces runner's reading: the JSON's loggedIn wins whatever
 // the exit code (a signed-out CLI exits non-zero and still prints it);
 // without it, exit 0 is a login, a run docker could not make (125), whose
@@ -255,6 +280,9 @@ func Claude(r runner.DockerResult) protocol.LoginPresence {
 // Kimi is the Kimi check: exit 0 present, 1 absent, anything that was not the check running UNKNOWN.
 func Kimi(r runner.DockerResult) protocol.LoginPresence { return byExit(r) }
 
+// Agy is the Antigravity CLI check: exit 0 present, 1 absent, anything that was not the check running UNKNOWN.
+func Agy(r runner.DockerResult) protocol.LoginPresence { return byExit(r) }
+
 func byExit(r runner.DockerResult) protocol.LoginPresence {
 	if r.TimedOut {
 		return protocol.LoginUnknown
@@ -269,7 +297,7 @@ func byExit(r runner.DockerResult) protocol.LoginPresence {
 }
 
 func unknownState(checkedAt, volume string) protocol.LoginState {
-	return protocol.LoginState{Claude: protocol.LoginUnknown, Kimi: protocol.LoginUnknown, CheckedAt: &checkedAt, Volume: &volume}
+	return protocol.LoginState{Claude: protocol.LoginUnknown, Kimi: protocol.LoginUnknown, Agy: protocol.LoginUnknown, CheckedAt: &checkedAt, Volume: &volume}
 }
 
 // JavaInstant is t as java.time.Instant.toString spells it: UTC, seconds, and

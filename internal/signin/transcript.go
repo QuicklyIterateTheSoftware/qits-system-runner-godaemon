@@ -24,6 +24,12 @@ import (
 //	Code expires in 1800s.
 //	Waiting for authorization to complete...
 //
+//	Open this URL in a browser to sign in with Google:
+//
+//	  https://accounts.google.com/o/oauth2/auth?access_type=offline&…
+//
+//	Paste the authorization code (or full callback URL) and press Enter:
+//
 // Not safe for concurrent use: the sign-in that owns it reads and appends under its own lock.
 type Transcript struct {
 	raw []byte
@@ -39,6 +45,9 @@ const DetailMax = 300
 // code and the CLI's next words land on the prompt's own line; a failure's
 // detail is those words, without the prompt.
 const ClaudePrompt = "Paste code here if prompted >"
+
+// AgyPrompt is Antigravity CLI's prompt for the authorization code.
+const AgyPrompt = "Paste the authorization code (or full callback URL) and press Enter:"
 
 var (
 	oscEscape  = regexp.MustCompile("\x1b\\][^\x07\x1b]*(?:\x07|\x1b\\\\)")
@@ -72,6 +81,9 @@ func (t *Transcript) ClaudeURL() (string, bool) { return group(claudeURL, t.Text
 // KimiURL is Kimi Code's device url: the first https url, once whole.
 func (t *Transcript) KimiURL() (string, bool) { return group(anyURL, t.Text()) }
 
+// AgyURL is Antigravity CLI's Google OAuth url: the first https url, once whole.
+func (t *Transcript) AgyURL() (string, bool) { return group(anyURL, t.Text()) }
+
 // KimiUserCode is Kimi Code's user code: after "enter code:", else the url's user_code.
 func (t *Transcript) KimiUserCode() (string, bool) {
 	if code, ok := group(enterCode, t.Text()); ok {
@@ -90,8 +102,10 @@ func (t *Transcript) LastLine() string {
 	lines := strings.Split(t.Text(), "\n")
 	for i := len(lines) - 1; i >= 0; i-- {
 		line := strings.TrimSpace(lines[i])
-		if strings.HasPrefix(line, ClaudePrompt) && len(line) > len(ClaudePrompt) {
-			line = strings.TrimSpace(line[len(ClaudePrompt):])
+		for _, prompt := range []string{ClaudePrompt, AgyPrompt} {
+			if strings.HasPrefix(line, prompt) && len(line) > len(prompt) {
+				line = strings.TrimSpace(line[len(prompt):])
+			}
 		}
 		if line != "" {
 			if r := []rune(line); len(r) > DetailMax {

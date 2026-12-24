@@ -34,11 +34,13 @@ var _ leases.FirstRun = (*Area)(nil)
 const (
 	claudeBox  = "qits-system-runner-sign-in-claude-r1"
 	kimiBox    = "qits-system-runner-sign-in-kimi-r1"
+	agyBox     = "qits-system-runner-sign-in-agy-r1"
 	claudeHome = "qits-system-runner-claude-sign-in-home-r1"
 	s1         = "0b9c7a3e-5d1f-4e2a-9b8c-7d6e5f4a3b2c"
 	s2         = "6a1f0e2d-3c4b-4a59-8e7f-6d5c4b3a2918"
 	signInURL  = "https://claude.com/cai/oauth/authorize?code=true&client_id=9d1c&response_type=code&state=AbC"
 	kimiURL    = "https://www.kimi.com/code/authorize_device?user_code=ABCD-1234"
+	agyURL     = "https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=884354&response_type=code&state=AbC"
 	theCode    = "c0de#st4te"
 )
 
@@ -781,7 +783,7 @@ func TestNoProbeImageAnUnknownHarnessAndAMissingExternalVolumeFailBeforeAnything
 	}
 	f.a.OnAck(context.Background(), protocol.Ack{ProbeImage: protocol.Ptr(testImage)})
 	f.signIn(s1, "gemini")
-	if f.last().State != protocol.SignInFailed || !strings.HasPrefix(*f.last().Detail, "unknown harness gemini (claude, kimi)") {
+	if f.last().State != protocol.SignInFailed || !strings.HasPrefix(*f.last().Detail, "unknown harness gemini (claude, kimi, agy)") {
 		t.Fatal(show(f.last()))
 	}
 
@@ -961,6 +963,7 @@ func TestSignInWorkNeverHoldsTheCaller(t *testing.T) {
 func TestTheProbeSendsLoginStateAndComesBackInFiveMinutesOrAnHour(t *testing.T) {
 	f := newArea(t, areaConfig{sync: true})
 	f.answerFor("run", KimiCheck, 0, "", "")
+	f.answerFor("run", AgyCheck, 0, "", "")
 	f.a.ScheduleProbe(0)
 	f.timers.pending(0)[0].f()
 	if len(f.session.logins()) != 0 {
@@ -972,7 +975,7 @@ func TestTheProbeSendsLoginStateAndComesBackInFiveMinutesOrAnHour(t *testing.T) 
 	f.a.ScheduleProbe(0)
 	f.timers.pending(0)[0].f()
 	logins := f.session.logins()
-	if len(logins) != 1 || logins[0].Claude != protocol.LoginAbsent || logins[0].Kimi != protocol.LoginPresent {
+	if len(logins) != 1 || logins[0].Claude != protocol.LoginAbsent || logins[0].Kimi != protocol.LoginPresent || logins[0].Agy != protocol.LoginPresent {
 		t.Fatal(logins)
 	}
 	if len(f.timers.pending(5*time.Minute)) != 1 {
@@ -983,21 +986,21 @@ func TestTheProbeSendsLoginStateAndComesBackInFiveMinutesOrAnHour(t *testing.T) 
 		t.Fatal(check)
 	}
 	r := check[0].Run(context.Background())
-	if !r.OK || r.Detail != "claude ABSENT, kimi PRESENT on "+dotClaude+" at "+probeChecked ||
-		fmt.Sprint(r.Data) != fmt.Sprint(map[string]any{"claude": "ABSENT", "kimi": "PRESENT", "checkedAt": probeChecked, "volume": dotClaude}) {
+	if !r.OK || r.Detail != "claude ABSENT, kimi PRESENT, agy PRESENT on "+dotClaude+" at "+probeChecked ||
+		fmt.Sprint(r.Data) != fmt.Sprint(map[string]any{"claude": "ABSENT", "kimi": "PRESENT", "agy": "PRESENT", "checkedAt": probeChecked, "volume": dotClaude}) {
 		t.Fatal(r)
 	}
 
 	f.answerFor("run", "status", 0, "{\"loggedIn\": true}\n", "")
 	f.timers.pending(5 * time.Minute)[0].f()
 	if len(f.timers.pending(time.Hour)) != 1 || len(f.timers.pending(5*time.Minute)) != 0 {
-		t.Fatal("both PRESENT: again in an hour, and the earlier schedule gone")
+		t.Fatal("all PRESENT: again in an hour, and the earlier schedule gone")
 	}
 }
 
 func TestTheLoginCheckBeforeAnyProbeIsOkAndSaysSo(t *testing.T) {
 	r := LoginCheck(nil)
-	if !r.OK || r.Detail != "the login has not been probed yet" || len(r.Data) != 4 || r.Data["claude"] != nil {
+	if !r.OK || r.Detail != "the login has not been probed yet" || len(r.Data) != 5 || r.Data["claude"] != nil || r.Data["agy"] != nil {
 		t.Fatal(r)
 	}
 }
@@ -1009,7 +1012,7 @@ func TestTeardownNamesTheHelpersAndTheSignInContainers(t *testing.T) {
 		got = append(got, string(i.Kind)+" "+i.Name)
 	}
 	eqStrings(t, "teardown", []string{"CONTAINER qits-system-runner-first-run-r1", "CONTAINER qits-system-runner-claude-credential-r1",
-		"CONTAINER " + claudeBox, "CONTAINER " + kimiBox}, got)
+		"CONTAINER " + claudeBox, "CONTAINER " + kimiBox, "CONTAINER " + agyBox}, got)
 }
 
 func TestTheLeasesFindTheFirstRunPortOnTheAreaValue(t *testing.T) {
@@ -1063,6 +1066,67 @@ func TestAProbeWithNoAnswerComesBackInAMinute(t *testing.T) {
 	f.answerFor("run", "status", 0, "{\"loggedIn\": true}\n", "")
 	f.timers.pending(time.Minute)[0].f()
 	if len(f.timers.pending(time.Hour)) != 1 {
-		t.Fatal("both PRESENT after it: again in an hour")
+		t.Fatal("all PRESENT after it: again in an hour")
+	}
+}
+
+// --- agy ---------------------------------------------------------------------------------------
+
+func TestAgyRelaysItsURLTakesTheCodeOnStdinAndSucceedsThenTheProbe(t *testing.T) {
+	f := newArea(t, areaConfig{sync: true})
+	f.answerFor("run", AgyCheck, 1, "", "")
+	f.signIn(s1, "agy")
+	eqStrings(t, "sent", []string{progress(s1, "agy", protocol.SignInStarting, "", "", "")}, f.sent())
+	eqStrings(t, "argv", []string{"docker", "run", "--rm", "--name", agyBox, "-i", "--user", "1000",
+		"--entrypoint", "agy", "-v", dotClaude + ":/claude-home", "-e", "HOME=/claude-home",
+		testImage, "login", "--no-browser"}, f.processes.last().argv)
+	if f.removalsOf(agyBox) == 0 {
+		t.Fatal("a leftover under the harness's name is removed first")
+	}
+
+	login := f.processes.last()
+	login.print("Open this URL in a browser to sign in with Google:\n\n  " + agyURL[:40])
+	if len(f.sent()) != 1 {
+		t.Fatal("half a url is not relayed")
+	}
+	login.print(agyURL[40:] + "\n\nPaste the authorization code (or full callback URL) and press Enter:\n")
+	eqStrings(t, "awaiting", []string{progress(s1, "agy", protocol.SignInStarting, "", "", ""),
+		progress(s1, "agy", protocol.SignInAwaitingCode, agyURL, "", "")}, f.sent())
+
+	f.code(s1, theCode)
+	if login.written() != theCode+"\n" {
+		t.Fatal(login.written())
+	}
+	login.exit(0)
+	if got := show(f.last()); got != progress(s1, "agy", protocol.SignInSucceeded, agyURL, "", "") {
+		t.Fatal(got)
+	}
+	if f.probed() != 1 {
+		t.Fatal("the probe runs and sends its loginState")
+	}
+	if f.a.RunningFor("agy") != "" {
+		t.Fatal("freed")
+	}
+	f.logs.none(t, theCode, agyURL)
+}
+
+func TestAnAlreadyLoggedInAgySucceedsAtOnceUnlessRenewed(t *testing.T) {
+	f := newArea(t, areaConfig{sync: true})
+	f.answerFor("run", AgyCheck, 0, "", "")
+	f.signIn(s1, "agy")
+	eqStrings(t, "sent", []string{progress(s1, "agy", protocol.SignInSucceeded, "", "", "already signed in")}, f.sent())
+	if f.processes.count() != 0 {
+		t.Fatal("already signed in: no browser login")
+	}
+	if f.probed() != 1 {
+		t.Fatal("probed")
+	}
+
+	f.renew(s2, "agy")
+	if f.processes.count() != 1 {
+		t.Fatal("renew skips the already-signed-in check")
+	}
+	if got := show(f.last()); got != progress(s2, "agy", protocol.SignInStarting, "", "", "") {
+		t.Fatal(got)
 	}
 }

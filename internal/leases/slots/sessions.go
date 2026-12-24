@@ -23,8 +23,8 @@ type SessionFile struct {
 // tasks, shell state, telemetry and logs.
 //
 // Left out on purpose, because every project shares it: the sign-in
-// (.credentials.json, .kimi-code's own), .claude.json, the settings
-// (settings.json, config.toml), plugins, skills and caches. One directory below
+// (.credentials.json, .kimi-code's own, .gemini/antigravity-cli/antigravity-oauth-token),
+// .claude.json, the settings (settings.json, config.toml), plugins, skills and caches. One directory below
 // .cache is in the list all the same: claude-cli-nodejs is no cache but the MCP
 // logs, whose lines name the session and its directory. A tool replaces
 // some of these files by a rename, which a mount over a file would break.
@@ -43,6 +43,7 @@ var SessionFiles = []SessionFile{
 	{Path: ".claude/telemetry"},
 	{Path: ".kimi-code/sessions"},
 	{Path: ".kimi-code/logs"},
+	{Path: ".gemini/antigravity-cli/brain"},
 	{Path: ".cache/claude-cli-nodejs"},
 	{Path: ".claude/history.jsonl", File: true},
 }
