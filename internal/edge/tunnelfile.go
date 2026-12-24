@@ -30,7 +30,9 @@ import (
 //  3. the rule: the answer may change only edge.routedCidrs and edge.mtu;
 //  4. the answer, written as qits-node-tunnel writes it, is staged in the
 //     state volume and the helper (mode tunnel-install) swaps it in and
-//     restarts the unit;
+//     restarts the unit, putting the old file back when it does not stay up.
+//     An answer that was rolled back, or whose old file could not be put back
+//     (an ERROR), is not tried again by this process;
 //  5. when the tunnel's DNS answered before the restart, it must answer again
 //     within TunnelBack; otherwise the helper (mode tunnel-restore) puts the
 //     old file back. An answer put back is not tried again by this process. A
@@ -87,7 +89,7 @@ func sleep(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// helperAnswers are the helper's exits that are its own answer: not joined,
+// helperAnswers are tunnel-restore's exits that are its own answer: not joined,
 // nothing done, or not staying up.
 var helperAnswers = []int{10, 11, 21}
 
@@ -233,6 +235,12 @@ func (f *TunnelFile) apply(ctx context.Context, current, served Tunnel, body []b
 		if result.ExitCode == RolledBack {
 			f.refused[sha] = true
 			f.note(slog.LevelWarn, "rolled-back", "system-runner put tunnel.json back: the unit did not stay up with "+change)
+			return false
+		}
+		if result.ExitCode == NotPutBack {
+			f.refused[sha] = true
+			f.note(slog.LevelError, "not-put-back-"+sha, "system-runner could not update tunnel.json ("+change+"): "+notBack(result, "the old file")+
+				". On the node: "+putBackByHand("/etc/qits/node-tunnel/tunnel.json"))
 			return false
 		}
 		if !result.OK() {

@@ -34,8 +34,10 @@ import (
 // If-None-Match naming that digest (and the refused ones); a 200's body must
 // be its SHA-256 ETag, is staged in the state volume, and the helper (mode
 // install) swaps it in and restarts the unit, rolling back when it does not
-// stay up. After each round, while the node has joined, TunnelFile refreshes
-// tunnel.json through the same helper (qits-3259).
+// stay up. A digest that was rolled back, or whose old one could not be put
+// back, is not tried again by this process. After each round, while the node
+// has joined, TunnelFile refreshes tunnel.json through the same helper
+// (qits-3259).
 //
 // The helper runs the runner's own image, privileged with the host's PID
 // namespace, under one fixed name: a second runner on the node (a rollover's
@@ -58,12 +60,22 @@ const (
 	VersionHeader = "X-Qits-Version"
 	// RolledBack is the helper's exit when the new file or binary did not stay up and the old one is back.
 	RolledBack = 20
+	// NotPutBack is the helper's exit when the old one could not be put back, or not whole.
+	NotPutBack = 22
 )
 
 // TunnelScript is the helper's script; $1 is the mode (digest, install,
 // tunnel-read, tunnel-install, tunnel-restore or leave), $2 the staged file's
 // digest. QITS_HOST_ROOT and QITS_STAGE are unset in production and point a
 // test at a directory.
+//
+// Both installs keep the old one as .old, and put it back by renaming, which
+// needs no space, when the new one does not stay up. Their exits:
+//
+//   - 0: updated;
+//   - 10, 11: not joined, or not prepared: nothing was changed;
+//   - 20 (RolledBack), 21: the old one is back, and stays up or does not;
+//   - 22 (NotPutBack): the old one is not back: the new one is still installed.
 const TunnelScript = `set -u
 H=${QITS_HOST_ROOT:-/proc/1/root}
 S=${QITS_STAGE:-/state}
@@ -97,10 +109,11 @@ if [ "$1" = tunnel-install ]; then
   if [ "$(sha256sum "$F.new" | cut -d' ' -f1)" != "$2" ]; then
     rm -f "$F.new"; echo "the staged file is not $2"; exit 11
   fi
-  cp -p "$F" "$F.old" || { rm -f "$F.new"; echo "could not keep $F.old"; exit 11; }
+  cp -p "$F" "$F.old" || { rm -f "$F.new" "$F.old"; echo "could not keep $F.old"; exit 11; }
   mv -f "$F.new" "$F" || { rm -f "$F.new"; echo "could not swap $F"; exit 11; }
   if up; then echo updated; exit 0; fi
-  cp -p "$F.old" "$F.new" && mv -f "$F.new" "$F"
+  mv -f "$F.old" "$F" \
+    || { echo "the new file did not stay up, and the old file could not be put back: the new one is still installed"; exit 22; }
   if up; then echo "rolled back"; exit 20; fi
   echo "rolled back, and the old file does not stay up either"; exit 21
 fi
@@ -117,10 +130,11 @@ cp "$S/node-tunnel/qits-node-tunnel" "$B.new" && chmod 0755 "$B.new" \
 if [ "$(sha256sum "$B.new" | cut -d' ' -f1)" != "$2" ]; then
   rm -f "$B.new"; echo "the staged binary is not $2"; exit 11
 fi
-cp -p "$B" "$B.old" || { rm -f "$B.new"; echo "could not keep $B.old"; exit 11; }
+cp -p "$B" "$B.old" || { rm -f "$B.new" "$B.old"; echo "could not keep $B.old"; exit 11; }
 mv -f "$B.new" "$B" || { rm -f "$B.new" "$B.old"; echo "could not swap $B"; exit 11; }
 if up; then rm -f "$B.old"; echo updated; exit 0; fi
-mv -f "$B.old" "$B"
+mv -f "$B.old" "$B" \
+  || { echo "the new binary did not stay up, and the old binary could not be put back: the new one is still installed"; exit 22; }
 if up; then echo "rolled back"; exit 20; fi
 echo "rolled back, and the old binary does not stay up either"; exit 21
 `
@@ -371,6 +385,12 @@ func (u *TunnelUpdate) Check(ctx context.Context) bool {
 		u.refused = append(u.refused, served)
 		u.log.Warn(fmt.Sprintf("system-runner put qits-node-tunnel %s back: %s (qits-network-access %s) did not stay up",
 			briefDigest(u.hostDigest), briefDigest(served), release))
+	case result.ExitCode == NotPutBack:
+		u.refused = append(u.refused, served)
+		u.log.Error(fmt.Sprintf("system-runner could not update qits-node-tunnel from %s to %s (qits-network-access %s): %s. On the node: %s",
+			briefDigest(u.hostDigest), briefDigest(served), release, notBack(result, "the old binary"), putBackByHand("/usr/local/bin/qits-node-tunnel")))
+		// Read the host again next round: the new one is installed, unless somebody puts the old one back.
+		u.hostDigest = ""
 	default:
 		timed := ""
 		if result.TimedOut {
@@ -382,6 +402,11 @@ func (u *TunnelUpdate) Check(ctx context.Context) bool {
 		u.hostDigest = ""
 	}
 	return true
+}
+
+// putBackByHand is the node's command for what NotPutBack left undone at path.
+func putBackByHand(path string) string {
+	return "mv -f " + path + ".old " + path + " && systemctl restart qits-node-tunnel"
 }
 
 // briefDigest is "sha256:" and the first 12 hex digits.

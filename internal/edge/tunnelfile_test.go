@@ -115,6 +115,8 @@ type fileFixture struct {
 	hostFile    *string
 	installExit int
 	restoreExit int
+	stdout      string // of an install
+	stderr      string
 }
 
 func newFileFixture(t *testing.T) *fileFixture {
@@ -137,11 +139,11 @@ func (f *fileFixture) InstallTunnel(_ context.Context, sha string) runner.Docker
 		f.t.Fatal(err)
 	}
 	eq(f.t, Sha256(staged), sha)
-	if f.installExit == 0 {
+	if f.installExit == 0 || f.installExit == NotPutBack {
 		s := string(staged)
 		f.hostFile = &s
 	}
-	return runner.DockerResult{ExitCode: f.installExit}
+	return runner.DockerResult{ExitCode: f.installExit, Stdout: f.stdout, Stderr: f.stderr}
 }
 
 func (f *fileFixture) RestoreTunnel(context.Context) runner.DockerResult {
@@ -278,6 +280,30 @@ func TestAUnitThatDoesNotStayUpIsPutBackByTheHelper(t *testing.T) {
 	f.calls = nil
 	tf.Round(bg)
 	eq(t, []string{"fetch", "read"}, f.calls)
+}
+
+func TestAnOldFileThatIsNotBackIsAnErrorAndTheAnswerNotTriedAgain(t *testing.T) {
+	f := newFileFixture(t)
+	f.installExit = NotPutBack
+	f.stdout, f.stderr = "on the way\nthe helper's sentence\n", "mv: no space left\n"
+	tf := f.file(f.serving(routed))
+	var errs []string
+	tf.log = func(level slog.Level, message string) {
+		if level == slog.LevelError {
+			errs = append(errs, message)
+		}
+	}
+	tf.Round(bg)
+	eq(t, []string{"system-runner could not update tunnel.json (routedCidrs [] -> [10.231.0.0/20]): the helper's sentence. On the node:" +
+		" mv -f /etc/qits/node-tunnel/tunnel.json.old /etc/qits/node-tunnel/tunnel.json && systemctl restart qits-node-tunnel"}, errs)
+	eq(t, []string{"fetch", "read", "probe", "install"}, f.calls, "nothing to wait for")
+	f.calls = nil
+	tf.Round(bg)
+	j := joined
+	f.hostFile = &j // somebody put the old one back
+	tf.Round(bg)
+	eq(t, []string{"fetch", "read", "fetch", "read"}, f.calls)
+	eq(t, 1, len(errs))
 }
 
 func TestATunnelSilentBeforeIsNotCheckedAfter(t *testing.T) {

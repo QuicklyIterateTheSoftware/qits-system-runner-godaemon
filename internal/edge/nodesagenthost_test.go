@@ -182,21 +182,6 @@ func TestTheAgentsHelper(t *testing.T) {
 	check(t, !h.InstallAgent(bg, sha, sha).OK())
 }
 
-// fails makes a tool of the helper fail when its arguments match a pattern of the shell. A copy that fails leaves a part, as
-// on a full disk.
-func (m agentMachine) fails(t *testing.T, tool, pattern string) {
-	t.Helper()
-	bin := filepath.Join(m.dir, "bin")
-	if err := os.MkdirAll(bin, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	part := ""
-	if tool == "cp" {
-		part = "for to; do :; done; echo part > \"$to\"; "
-	}
-	stub(t, filepath.Join(bin, tool), "#!/bin/sh\ncase \"$*\" in "+pattern+") "+part+"echo no space left >&2; exit 1;; esac\nexec /bin/"+tool+" \"$@\"\n")
-}
-
 // An answer says that the old agent is back only when its program and its unit are.
 func TestTheAgentScriptSaysWhenTheOldOneIsNotBack(t *testing.T) {
 	old, next, crash := anAgent(buildA, "old"), anAgent(buildB, "new"), anAgent(buildB, "crash")
@@ -228,10 +213,10 @@ func TestTheAgentScriptSaysWhenTheOldOneIsNotBack(t *testing.T) {
 			var r scriptRun
 			if c.restore {
 				eq(t, scriptRun{0, "updated"}, m.install(t, c.program))
-				m.fails(t, c.tool, c.pattern)
+				fails(t, m.dir, c.tool, c.pattern)
 				r = m.run(t, "restore", Sha256([]byte(c.program)))
 			} else {
-				m.fails(t, c.tool, c.pattern)
+				fails(t, m.dir, c.tool, c.pattern)
 				r = m.install(t, c.program)
 			}
 			eq(t, c.exit, r.exit, r.out)

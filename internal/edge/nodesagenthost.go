@@ -15,13 +15,12 @@ const AgentPurpose = "nodes-agent"
 // StagedAgent is where the staged program sits below the state directory.
 const StagedAgent = "nodes-agent/nodes-agent"
 
-// The helper's exits, beside 0 and RolledBack.
+// The helper's exits, beside 0, RolledBack and NotPutBack.
 const (
 	agentMoved      = 10 // absent, stopped or replaced meanwhile: nothing was done
 	agentNotStaged  = 11 // could not prepare: nothing was changed
 	agentNoProgram  = 12 // the new program prints no unit: nothing was changed
 	agentBothFailed = 21 // the old one is back and does not stay up either
-	agentNotBack    = 22 // the old program, or its unit, could not be put back
 )
 
 // AgentScript is the helper's script; $1 is the mode.

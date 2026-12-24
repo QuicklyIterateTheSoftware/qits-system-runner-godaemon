@@ -239,8 +239,8 @@ func (a *NodesAgent) install(ctx context.Context, state agentState, answer Agent
 		a.failed(ctx, offer, "the new agent did not stay up; the old one was put back")
 	case result.ExitCode == agentBothFailed:
 		a.failed(ctx, offer, "the new agent did not stay up; the old one was put back and does not stay up either")
-	case result.ExitCode == agentNotBack:
-		a.failed(ctx, offer, notBack(result))
+	case result.ExitCode == NotPutBack:
+		a.failed(ctx, offer, notBack(result, "the old program"))
 	case result.ExitCode == agentNoProgram:
 		a.failed(ctx, offer, "the new program does not start on this machine, or its unit could not be written; nothing was changed")
 	case result.ExitCode == agentMoved:
@@ -295,8 +295,8 @@ func (a *NodesAgent) restore(ctx context.Context, offer agentOffer) {
 		a.failed(ctx, offer, why)
 	case result.ExitCode == agentBothFailed:
 		a.failed(ctx, offer, why+" and does not stay up either")
-	case result.ExitCode == agentNotBack:
-		a.failed(ctx, offer, "it did not reach the control service: "+notBack(result))
+	case result.ExitCode == NotPutBack:
+		a.failed(ctx, offer, "it did not reach the control service: "+notBack(result, "the old program"))
 	case result.ExitCode == agentMoved:
 		a.save(agentState{})
 	case result.ExitCode == agentNotStaged:
@@ -306,12 +306,12 @@ func (a *NodesAgent) restore(ctx context.Context, offer agentOffer) {
 	}
 }
 
-// notBack is the helper's own sentence about an old agent that is not back: the last line that it said. What a tool said
-// on the way is on stderr.
-func notBack(result runner.DockerResult) string {
+// notBack is the helper's own sentence about an old one that is not back (NotPutBack): the last line that it said, or
+// that old could not be put back. What a tool said on the way is on stderr.
+func notBack(result runner.DockerResult, old string) string {
 	said := strings.TrimSpace(result.Stdout)
 	if said = strings.TrimSpace(said[strings.LastIndex(said, "\n")+1:]); said == "" {
-		return "the old program could not be put back"
+		return old + " could not be put back"
 	}
 	return said
 }

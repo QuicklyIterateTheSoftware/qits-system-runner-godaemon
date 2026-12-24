@@ -193,19 +193,19 @@ func TestAnOldAgentThatIsNotBackIsReportedAsSuch(t *testing.T) {
 		return f.Reason
 	}
 	n := newAgentNode(t)
-	n.result = runner.DockerResult{ExitCode: agentNotBack, Stdout: "a word before\n" + said + "\n", Stderr: "mv: no\n"}
+	n.result = runner.DockerResult{ExitCode: NotPutBack, Stdout: "a word before\n" + said + "\n", Stderr: "mv: no\n"}
 	n.round()
 	eq(t, said, last(n))
 
 	n = newAgentNode(t)
 	n.answer = offers(false)
-	n.restored = runner.DockerResult{ExitCode: agentNotBack, Stdout: said, Stderr: "mv: no\n"}
+	n.restored = runner.DockerResult{ExitCode: NotPutBack, Stdout: said, Stderr: "mv: no\n"}
 	n.round()
 	eq(t, "it did not reach the control service: "+said, last(n))
 	check(t, !strings.Contains(last(n), "was put back"))
 
 	n = newAgentNode(t)
-	n.result = failed(agentNotBack, "")
+	n.result = failed(NotPutBack, "")
 	n.round()
 	eq(t, "the old program could not be put back", last(n))
 }

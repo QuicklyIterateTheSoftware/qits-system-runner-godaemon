@@ -60,6 +60,8 @@ type updateFixture struct {
 	shared    bool
 	known     bool
 	answer    Answer
+	stdout    string // of an install
+	stderr    string
 }
 
 func newUpdateFixture(t *testing.T, digest string, digestOK bool, installExit int, answer Answer) *updateFixture {
@@ -71,7 +73,7 @@ func (f *updateFixture) Digest(context.Context) (string, bool) { return f.digest
 func (f *updateFixture) Install(_ context.Context, sha string) runner.DockerResult {
 	f.installs = append(f.installs, sha)
 	check(f.t, exists(filepath.Join(f.dir, StagedTunnelBinary)), "staged before")
-	return runner.DockerResult{ExitCode: f.installEx}
+	return runner.DockerResult{ExitCode: f.installEx, Stdout: f.stdout, Stderr: f.stderr}
 }
 func (f *updateFixture) Leave(context.Context) runner.DockerResult {
 	f.leaves++
@@ -183,6 +185,29 @@ func TestARolledBackDigestIsNotTriedAgain(t *testing.T) {
 	u.Check(bg)
 	eq(t, []string{newSha}, f.installs)
 	eq(t, []string{oldSha, newSha}, f.asked[1])
+}
+
+func TestADigestWhoseOldOneIsNotBackIsAnErrorAndNotTriedAgain(t *testing.T) {
+	for name, onHost := range map[string]string{"the new one is still there": newSha, "somebody put the old one back": oldSha} {
+		t.Run(name, func(t *testing.T) {
+			f := newUpdateFixture(t, oldSha, true, NotPutBack, served(newBinary))
+			f.stdout, f.stderr = "on the way\nthe helper's sentence\n", "mv: no space left\n"
+			u := f.update()
+			log, buf := newLog()
+			u.log = log
+			check(t, u.Check(bg))
+			said := buf.String()
+			eq(t, 1, strings.Count(said, "level=ERROR"), said)
+			check(t, strings.Contains(said, ": the helper's sentence. On the node: mv -f /usr/local/bin/qits-node-tunnel.old"+
+				" /usr/local/bin/qits-node-tunnel && systemctl restart qits-node-tunnel"), said)
+			f.digest = onHost
+			u.Check(bg)
+			u.Check(bg)
+			eq(t, []string{newSha}, f.installs)
+			eq(t, []string{onHost, newSha}, f.asked[1], "the host is read again")
+			eq(t, 1, strings.Count(buf.String(), "level=ERROR"))
+		})
+	}
 }
 
 func TestABodyThatIsNotItsEtagIsRefused(t *testing.T) {
