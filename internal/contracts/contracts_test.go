@@ -72,7 +72,7 @@ func TestMain(m *testing.M) {
 
 func ownPacts(t *testing.T) []contracts.ConsumerPact {
 	t.Helper()
-	return []contracts.ConsumerPact{systemPact(t), idpPact(t), observabilityPact(t), egressPact(t), networkAccessPact(t)}
+	return []contracts.ConsumerPact{systemPact(t), idpPact(t), observabilityPact(t), egressPact(t), networkAccessPact(t), nodesControlPact(t)}
 }
 
 func TestOwnPacts(t *testing.T) {

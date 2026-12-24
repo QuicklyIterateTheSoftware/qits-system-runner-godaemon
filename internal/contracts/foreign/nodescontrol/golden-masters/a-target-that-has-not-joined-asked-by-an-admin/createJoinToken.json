@@ -1,0 +1,19 @@
+{
+  "token": "qits_node_AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM",
+  "expiresAt": "2026-01-01T00:00:00Z",
+  "node": {
+    "id": "00000000-0000-4000-8000-000000000001",
+    "target": "spare",
+    "name": "spare",
+    "nameProblem": null,
+    "address": null,
+    "publicKey": null,
+    "joinedAt": null,
+    "lastContactAt": null,
+    "joinTokenExpiresAt": "2026-01-01T00:00:00Z",
+    "publicAddresses": [],
+    "allowedPorts": [],
+    "memoryLimitMb": 128,
+    "report": null
+  }
+}
