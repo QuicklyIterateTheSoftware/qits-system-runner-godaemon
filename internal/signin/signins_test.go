@@ -329,7 +329,8 @@ func (f *areaFixture) removalsOf(name string) int {
 func TestClaudeRelaysItsURLTakesTheCodeOnStdinAndSucceedsWithItsKeysThenTheProbe(t *testing.T) {
 	f := newArea(t, areaConfig{sync: true})
 	f.signIn(s1, "claude")
-	eqStrings(t, "sent", []string{progress(s1, "claude", protocol.SignInStarting, "", "", "")}, f.sent())
+	claudeStarting := "Starting claude login in " + testImage + "..."
+	eqStrings(t, "sent", []string{progress(s1, "claude", protocol.SignInStarting, "", "", claudeStarting)}, f.sent())
 	eqStrings(t, "argv", []string{"docker", "run", "--rm", "--name", claudeBox, "-i", "--user", "1000",
 		"--entrypoint", "claude", "-v", dotClaude + ":/claude-home", "-e", "HOME=/claude-home", "-e",
 		"CLAUDE_CONFIG_DIR=/claude-home/.claude", testImage, "auth", "login"}, f.processes.last().argv)
@@ -345,14 +346,18 @@ func TestClaudeRelaysItsURLTakesTheCodeOnStdinAndSucceedsWithItsKeysThenTheProbe
 
 	login := f.processes.last()
 	login.print("\x1b[2mOpening browser to sign in…\x1b[0m\n")
+	beforeHalf := len(f.sent())
 	login.print("If the browser didn't open, visit: " + signInURL[:40])
-	if len(f.sent()) != 1 {
+	if len(f.sent()) != beforeHalf {
 		t.Fatal("half a url is not relayed")
 	}
 	login.print(signInURL[40:] + "\n")
 	login.print("Paste code here if prompted > ")
-	eqStrings(t, "awaiting", []string{progress(s1, "claude", protocol.SignInStarting, "", "", ""),
-		progress(s1, "claude", protocol.SignInAwaitingCode, signInURL, "", "")}, f.sent())
+	eqStrings(t, "awaiting", []string{
+		progress(s1, "claude", protocol.SignInStarting, "", "", claudeStarting),
+		progress(s1, "claude", protocol.SignInStarting, "", "", "Opening browser to sign in…"),
+		progress(s1, "claude", protocol.SignInAwaitingCode, signInURL, "", ""),
+	}, f.sent())
 
 	f.code(s1, theCode)
 	if login.written() != theCode+"\n" {
@@ -427,7 +432,7 @@ func TestKimiRelaysItsURLAndUserCodeAndSucceedsWithoutFirstRunKeys(t *testing.T)
 	login.print("Opening browser for Kimi device login: " + kimiURL + "\n")
 	login.print("If the browser did not open, paste the URL above and enter code: ABCD-1234\n")
 	login.print("Code expires in 1800s.\nWaiting for authorization to complete...\n")
-	eqStrings(t, "sent", []string{progress(s1, "kimi", protocol.SignInStarting, "", "", ""),
+	eqStrings(t, "sent", []string{progress(s1, "kimi", protocol.SignInStarting, "", "", "Starting kimi login in "+testImage+"..."),
 		progress(s1, "kimi", protocol.SignInAwaitingBrowser, kimiURL, "ABCD-1234", "")}, f.sent())
 	f.code(s1, "nothing-asks-for-this")
 	if login.written() != "" {
@@ -578,7 +583,7 @@ func TestALoginQitsEgressHoldsIsAlreadySignedInAndOneWithARefreshErrorSignsInAga
 	}
 	f.door.getBody = heldBody("invalid_grant")
 	f.signIn(s2, "claude")
-	if got := show(f.last()); got != progress(s2, "claude", protocol.SignInStarting, "", "", "") {
+	if got := show(f.last()); got != progress(s2, "claude", protocol.SignInStarting, "", "", "Starting claude login in "+testImage+"...") {
 		t.Fatal(got)
 	}
 	if f.processes.count() != 1 {
@@ -639,7 +644,7 @@ func (f *areaFixture) untouched(t *testing.T) {
 func TestARenewalSignsInAlthoughQitsEgressHoldsALoginAndReplacesIt(t *testing.T) {
 	f := heldLogin(t)
 	f.renew(s1, "claude")
-	eqStrings(t, "sent", []string{progress(s1, "claude", protocol.SignInStarting, "", "", "")}, f.sent())
+	eqStrings(t, "sent", []string{progress(s1, "claude", protocol.SignInStarting, "", "", "Starting claude login in "+testImage+"...")}, f.sent())
 	if len(f.runs()) != 0 || f.door.gets != 0 {
 		t.Fatal("nobody is asked whether claude is logged in:", f.lastArgs(), f.door.gets)
 	}
@@ -827,7 +832,7 @@ func TestACancelKillsTheLoginRemovesItsContainerAndFreesTheHarness(t *testing.T)
 		t.Fatal("a second cancel is nobody's")
 	}
 	f.signIn(s2, "kimi")
-	if got := show(f.last()); got != progress(s2, "kimi", protocol.SignInStarting, "", "", "") {
+	if got := show(f.last()); got != progress(s2, "kimi", protocol.SignInStarting, "", "", "Starting kimi login in "+testImage+"...") {
 		t.Fatal(got)
 	}
 }
@@ -1076,7 +1081,8 @@ func TestAgyRelaysItsURLTakesTheCodeOnStdinAndSucceedsThenTheProbe(t *testing.T)
 	f := newArea(t, areaConfig{sync: true})
 	f.answerFor("run", AgyCheck, 1, "", "")
 	f.signIn(s1, "agy")
-	eqStrings(t, "sent", []string{progress(s1, "agy", protocol.SignInStarting, "", "", "")}, f.sent())
+	agyStarting := "Starting agy login in " + testImage + "..."
+	eqStrings(t, "sent", []string{progress(s1, "agy", protocol.SignInStarting, "", "", agyStarting)}, f.sent())
 	eqStrings(t, "argv", []string{"docker", "run", "--rm", "--name", agyBox, "-i", "--user", "1000",
 		"--entrypoint", "agy", "-v", dotClaude + ":/claude-home", "-e", "HOME=/claude-home",
 		testImage, "login", "--no-browser"}, f.processes.last().argv)
@@ -1086,12 +1092,16 @@ func TestAgyRelaysItsURLTakesTheCodeOnStdinAndSucceedsThenTheProbe(t *testing.T)
 
 	login := f.processes.last()
 	login.print("Open this URL in a browser to sign in with Google:\n\n  " + agyURL[:40])
-	if len(f.sent()) != 1 {
-		t.Fatal("half a url is not relayed")
-	}
+	eqStrings(t, "relayed startup line but not half url", []string{
+		progress(s1, "agy", protocol.SignInStarting, "", "", agyStarting),
+		progress(s1, "agy", protocol.SignInStarting, "", "", "Open this URL in a browser to sign in with Google:"),
+	}, f.sent())
 	login.print(agyURL[40:] + "\n\nPaste the authorization code (or full callback URL) and press Enter:\n")
-	eqStrings(t, "awaiting", []string{progress(s1, "agy", protocol.SignInStarting, "", "", ""),
-		progress(s1, "agy", protocol.SignInAwaitingCode, agyURL, "", "")}, f.sent())
+	eqStrings(t, "awaiting", []string{
+		progress(s1, "agy", protocol.SignInStarting, "", "", agyStarting),
+		progress(s1, "agy", protocol.SignInStarting, "", "", "Open this URL in a browser to sign in with Google:"),
+		progress(s1, "agy", protocol.SignInAwaitingCode, agyURL, "", ""),
+	}, f.sent())
 
 	f.code(s1, theCode)
 	if login.written() != theCode+"\n" {
@@ -1126,7 +1136,25 @@ func TestAnAlreadyLoggedInAgySucceedsAtOnceUnlessRenewed(t *testing.T) {
 	if f.processes.count() != 1 {
 		t.Fatal("renew skips the already-signed-in check")
 	}
-	if got := show(f.last()); got != progress(s2, "agy", protocol.SignInStarting, "", "", "") {
+	if got := show(f.last()); got != progress(s2, "agy", protocol.SignInStarting, "", "", "Starting agy login in "+testImage+"...") {
 		t.Fatal(got)
+	}
+}
+
+func TestSignInReportsPullProgressAndSkipsDockerHelpOnFailure(t *testing.T) {
+	f := newArea(t, areaConfig{sync: true})
+	f.answerFor("image-inspect", testImage, 1, "", "No such image")
+	f.answerFor("run", AgyCheck, 1, "", "")
+	f.signIn(s1, "agy")
+	eqStrings(t, "pull then start", []string{
+		progress(s1, "agy", protocol.SignInStarting, "", "", "Pulling image "+testImage+"..."),
+		progress(s1, "agy", protocol.SignInStarting, "", "", "Starting agy login in "+testImage+"..."),
+	}, f.sent())
+	login := f.processes.last()
+	login.print("docker: Error response from daemon: exec: \"agy\": executable file not found in $PATH.\n")
+	login.print("Run 'docker run --help' for more information.\n")
+	login.exit(127)
+	if got := *f.last().Detail; got != `docker: Error response from daemon: exec: "agy": executable file not found in $PATH.` {
+		t.Fatalf("want real docker error, got %q", got)
 	}
 }

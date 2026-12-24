@@ -96,10 +96,13 @@ func (t *Transcript) KimiUserCode() (string, bool) {
 	return group(userCodeIn, url)
 }
 
-// LastLine is the last non-blank line, stripped, without a ClaudePrompt in
-// front of other words, and at most DetailMax characters; "" when none.
+// LastLine is the last meaningful non-blank line, stripped, without a
+// ClaudePrompt or AgyPrompt in front of other words, skipping trailing
+// `Run 'docker ... --help'` boilerplate, and at most DetailMax characters;
+// "" when none.
 func (t *Transcript) LastLine() string {
 	lines := strings.Split(t.Text(), "\n")
+	fallback := ""
 	for i := len(lines) - 1; i >= 0; i-- {
 		line := strings.TrimSpace(lines[i])
 		for _, prompt := range []string{ClaudePrompt, AgyPrompt} {
@@ -107,14 +110,52 @@ func (t *Transcript) LastLine() string {
 				line = strings.TrimSpace(line[len(prompt):])
 			}
 		}
-		if line != "" {
-			if r := []rune(line); len(r) > DetailMax {
-				return string(r[:DetailMax])
-			}
-			return line
+		if line == "" {
+			continue
 		}
+		if r := []rune(line); len(r) > DetailMax {
+			line = string(r[:DetailMax])
+		}
+		if fallback == "" {
+			fallback = line
+		}
+		if isDockerHelpLine(line) {
+			continue
+		}
+		return line
+	}
+	return fallback
+}
+
+// LastCompleteLine is the last complete (newline-terminated) non-blank line
+// suitable for live STARTING progress: never a half-read line, never a line
+// carrying a URL (which is relayed once whole through URL), and never docker
+// help boilerplate.
+func (t *Transcript) LastCompleteLine() string {
+	text := t.Text()
+	nl := strings.LastIndexByte(text, '\n')
+	if nl < 0 {
+		return ""
+	}
+	lines := strings.Split(text[:nl], "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" || isDockerHelpLine(line) ||
+			strings.Contains(line, "https://") || strings.Contains(line, "http://") ||
+			strings.HasPrefix(line, ClaudePrompt) || strings.HasPrefix(line, AgyPrompt) {
+			continue
+		}
+		if r := []rune(line); len(r) > DetailMax {
+			return string(r[:DetailMax])
+		}
+		return line
 	}
 	return ""
+}
+
+func isDockerHelpLine(line string) bool {
+	return (strings.HasPrefix(line, "Run 'docker ") && strings.HasSuffix(line, "--help' for more information.")) ||
+		(strings.HasPrefix(line, "See 'docker ") && strings.HasSuffix(line, "--help'."))
 }
 
 // CleanTranscript is text without ANSI escapes or control characters but newlines and tabs.
