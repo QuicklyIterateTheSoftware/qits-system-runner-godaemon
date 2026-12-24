@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,7 +26,9 @@ import (
 //   - BuilderResolvers, the build plane's resolvers (SteadyResolvers over
 //     NodeTunnel.resolvers, qits-2260).
 //
-// The tunnel update rounds, the conntrack sweep and the resolver choice run
+// NodesAgent beside them follows nodes-agent (qits-5018).
+//
+// The update rounds, the conntrack sweep and the resolver choice run
 // on the area's own goroutines; no method that a node lane calls waits on
 // docker or the probe, except ApplyNetworking (a lease's own create, as in
 // Java), SuccessorNetworking (the self-update's goroutine), BuilderResolvers
@@ -38,6 +41,7 @@ type Area struct {
 	steady   *SteadyResolvers
 	node     *NodeResolvers
 	update   *TunnelUpdate
+	agent    *NodesAgent
 	sweep    *ConntrackSweep
 	checks   []runner.HealthCheck
 
@@ -62,6 +66,9 @@ type Options struct {
 		TunnelHost
 		FileHost
 	}
+	// AgentHost replaces the helpers for nodes-agent, and AgentService its control service (tests).
+	AgentHost    AgentHost
+	AgentService AgentService
 	// Conntrack are the sweep's seams.
 	Conntrack ConntrackOptions
 }
@@ -89,10 +96,7 @@ func New(env runner.Env, o Options) *Area {
 	a.tunnel = NewNodeTunnel(o.Probe, probeHost, o.ResolvConf, log)
 	a.steady = NewSteadyResolvers(a.tunnel.Resolvers, env.Clock, SteadyHold, log)
 	a.node = NewNodeResolvers(a.platform.Choice, a.steady.Get, env.Clock, log)
-	var host interface {
-		TunnelHost
-		FileHost
-	} = o.TunnelHost
+	var host nodeHost = o.TunnelHost
 	if host == nil {
 		host = &dockerTunnelHost{docker: env.Docker, runnerID: s.RunnerID, image: o.OwnImage, log: log}
 	}
@@ -102,6 +106,17 @@ func New(env runner.Env, o Options) *Area {
 		}
 		return env.Session.Bearer(ctx)
 	}
+	turn := &hostTurn{}
+	host = tunnelTurn{nodeHost: host, turn: turn, now: env.Clock}
+	if o.AgentHost == nil {
+		o.AgentHost = &dockerAgentHost{docker: env.Docker, runnerID: s.RunnerID, image: o.OwnImage, log: log}
+	}
+	if base := NodesURL(s.URL); o.AgentService == nil && base != "" {
+		o.AgentService = NewHTTPAgentService(base, bearer)
+	}
+	// Not sure counts as the platform host, which is updated last.
+	platformHost := func(ctx context.Context) bool { return a.platform.lookupSafely(ctx).Overlay }
+	a.agent = NewNodesAgent(s.RunnerID, "linux-"+runtime.GOARCH, s.StateDir, o.AgentHost, o.AgentService, platformHost, turn, env.Clock, nil, log)
 	networkAccess := NetworkAccessURL(s.URL)
 	a.update = NewTunnelUpdate(networkAccess, s.StateDir, host, o.Fetch("application/octet-stream"), bearer, log).
 		WithFile(NewTunnelFile(networkAccess, s.RunnerID, s.StateDir, host, o.Fetch("application/json"), bearer,
@@ -115,12 +130,15 @@ func New(env runner.Env, o Options) *Area {
 // process, later calls change nothing.
 func (a *Area) Start(context.Context) {
 	a.update.Start()
+	a.agent.Start()
 	a.sweep.Start()
 	a.refresh()
 }
 
-// Stop ends the area's goroutines; a tunnel round under way finishes.
+// Stop ends the area's goroutines; a tunnel round under way finishes, and so does an
+// installation of nodes-agent.
 func (a *Area) Stop() {
+	a.agent.Close()
 	a.update.Close()
 	a.sweep.Close()
 	a.cancel()
@@ -131,6 +149,7 @@ func (a *Area) Stop() {
 // decommission may have ended ctx already; the leave is bounded by LeaveWait
 // and docker's deadlines instead, and returns within about a minute plus them.
 func (a *Area) LeaveNetwork(ctx context.Context) {
+	a.agent.Close() // a round of the tunnel may wait for its turn; nodes-agent itself stays on the node
 	a.update.Leave(context.WithoutCancel(ctx))
 }
 
