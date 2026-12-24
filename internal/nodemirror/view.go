@@ -72,6 +72,16 @@ func (a *Area) GitWaits(policy *slots.Policy, entry protocol.LeaseEntry) (why st
 	if policy == nil {
 		return ""
 	}
+	if policy.Type == protocol.SlotImageBuild {
+		// the shared builder pulls through the mirror (qits-5199)
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if a.holdingLocked() {
+			a.waited = true
+			return HoldWaits
+		}
+		return ""
+	}
 	kind := policy.NodeGitObjects()
 	if kind == slots.NodeGitNone || (kind == slots.NodeGitRepository && entry.Repository == nil) {
 		return ""

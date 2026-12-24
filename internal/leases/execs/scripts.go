@@ -1,5 +1,6 @@
 // Code ported verbatim from LeaseExecs.java's text blocks; do not edit by hand
-// without changing the Java the same way.
+// without changing the Java the same way. Go's own: Runs, and what States and
+// Wait say of the file cut (qits-5199).
 
 package execs
 
@@ -109,7 +110,9 @@ ended() {
   case "$rc" in ''|*[!0-9]*) return 1 ;; esac
   o0=0
   [ -f "$d/oom0" ] && [ ! -L "$d/oom0" ] && read -r o0 _ < "$d/oom0"
-  echo "$id $u EXITED $rc ${o0:-0} ${o1:-0}"
+  cut=
+  [ -f "$d/cut" ] && [ ! -f "$d/cancelled" ] && cut=' cut'
+  echo "$id $u EXITED $rc ${o0:-0} ${o1:-0}$cut"
 }
 for id in "$@"; do
   d=$p$id
@@ -140,6 +143,22 @@ for id in "$@"; do
     esac
   fi
 done
+`
+
+// Runs is the commands that run, and marks each with the file cut when $2 is
+// not empty. As in States, one without a pid yet runs.
+const Runs = `p=$1; cut=$2
+for d in "$p"*; do
+  [ -d "$d" ] && [ ! -L "$d" ] && [ ! -f "$d/exit" ] && [ ! -f "$d/cancelled" ] || continue
+  if [ -f "$d/pid" ]; then
+    read -r pid _ < "$d/pid"
+    case "$pid" in ''|*[!0-9]*) continue ;; esac
+    [ -d "/proc/$pid" ] || continue
+  fi
+  [ -z "$cut" ] || : > "$d/cut"
+  echo "runs ${d#"$p"}"
+done
+echo done
 `
 
 // Page is LeaseExecs.PAGE.
@@ -381,7 +400,9 @@ case "$rc" in *[!0-9]*) rc= ;; esac
 if [ -n "$rc" ]; then
   o0=0
   [ -f "$d/oom0" ] && [ ! -L "$d/oom0" ] && read -r o0 _ < "$d/oom0"
-  echo "$id $u EXITED $rc ${o0:-0} ${o1:-0}"
+  cut=
+  [ -f "$d/cut" ] && [ ! -f "$d/cancelled" ] && cut=' cut'
+  echo "$id $u EXITED $rc ${o0:-0} ${o1:-0}$cut"
 elif [ -f "$d/cancelled" ]; then
   echo "$id $u CANCELLED"
 else

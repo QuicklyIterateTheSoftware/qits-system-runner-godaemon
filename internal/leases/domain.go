@@ -565,6 +565,68 @@ func (d *Domain) Exec(ctx context.Context, request protocol.Exec) protocol.ExecR
 	return result
 }
 
+// Busy is why the node mirror may still be read through (qits-5199): a release
+// command that starts or runs, or a build of the shared builder; "" when there
+// is none. What docker does not say counts as running.
+func (d *Domain) Busy(ctx context.Context) string {
+	if d.execs.Starting() {
+		return "a command starts"
+	}
+	seen, err := d.containers.List(ctx)
+	if err != nil {
+		return err.Error()
+	}
+	for _, s := range seen {
+		if !s.Running() {
+			continue
+		}
+		switch d.typeOf(s) {
+		case protocol.SlotImageBuild:
+			return "image build " + s.LeaseID + " runs"
+		case protocol.SlotRelease, "":
+			ids, err := d.execs.Running(ctx, s.ID, false)
+			if len(ids) > 0 {
+				return "exec " + ids[0] + " runs in lease " + s.LeaseID
+			}
+			if err != nil {
+				return "it is not known what runs in lease " + s.LeaseID + ": " + err.Error()
+			}
+		}
+	}
+	return ""
+}
+
+// Cut marks every release command that runs now: the node mirror is stopped
+// under it, so its failure says nothing of it (execs.CutDetail).
+func (d *Domain) Cut(ctx context.Context) {
+	seen, err := d.containers.List(ctx)
+	if err != nil {
+		d.log.Warn("system-runner could not mark the commands its node mirror is stopped under: " + err.Error())
+		return
+	}
+	for _, s := range seen {
+		if t := d.typeOf(s); !s.Running() || t != protocol.SlotRelease && t != "" {
+			continue
+		}
+		ids, err := d.execs.Running(ctx, s.ID, true)
+		if len(ids) > 0 {
+			d.log.Warn(fmt.Sprintf("system-runner stops its node mirror under exec %s of lease %s", strings.Join(ids, ", "), s.LeaseID))
+		}
+		if err != nil {
+			d.log.Warn(fmt.Sprintf("system-runner may not have marked the commands of lease %s, under which it stops its node mirror: %s", s.LeaseID, err))
+		}
+	}
+}
+
+// typeOf is seen's slot type: the estate's when docker did not say it, "" when neither does.
+func (d *Domain) typeOf(seen containers.Seen) protocol.SlotType {
+	if seen.SlotType == "" {
+		entry, _ := d.entryOf(seen.LeaseID)
+		return entry.SlotType
+	}
+	return protocol.SlotType(seen.SlotType)
+}
+
 // exited pushes an exec-exited frame when a started command finishes; dropped
 // while offline. A memory shrink that waited for the command is tried again,
 // and a preparer that is to be replaced once nothing runs in it (qits-4734).

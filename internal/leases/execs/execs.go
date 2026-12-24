@@ -95,6 +95,9 @@ const (
 	Redacted = "***"
 	// MinSecret is the shortest value redacted. Java: DockerOperations.MIN_SECRET.
 	MinSecret = 6
+	// CutDetail is a command's end that says nothing of the command: it failed
+	// and had been marked, as the node mirror was stopped while it ran (qits-5199).
+	CutDetail = "the node mirror was replaced while it ran"
 	// FileSuffix is what a secret's variable becomes when it is a file.
 	FileSuffix = "_FILE"
 )
@@ -304,6 +307,10 @@ type Execs struct {
 	watchers map[string]context.CancelFunc
 	pids     map[string]int
 	closed   bool
+	// starting is how many STARTs are under way, counted before they are told
+	// of a hold; late is until when one that timed out may still begin (qits-5199).
+	starting int
+	late     time.Time
 }
 
 // New is the execs over d.
@@ -365,6 +372,10 @@ func (e *Execs) Exec(ctx context.Context, request protocol.Exec) (answer protoco
 			answer = result(request.RequestID, protocol.StatusFailed, fmt.Sprintf("exec %s failed: %v", request.Op, p))
 		}
 	}()
+	if request.Op == protocol.ExecStart {
+		e.startsBy(1)
+		defer e.startsBy(-1)
+	}
 	if r := e.refusal(request); r != nil {
 		return *r
 	}
@@ -513,6 +524,9 @@ func (e *Execs) start(ctx context.Context, r protocol.Exec, entry protocol.Lease
 	if ran.OK() || ran.TimedOut { // timed out, the command may run
 		e.mu.Lock()
 		e.unread[key2(r.LeaseID, execID)] = time.Time{}
+		if ran.TimedOut {
+			e.late = e.d.Now().Add(e.d.Docker.Deadline)
+		}
 		e.mu.Unlock()
 	}
 	l.started()
@@ -714,6 +728,10 @@ func ParseLines(output string) []Line {
 				}
 			}
 			oom := rc != nil && *rc == 137 && before != nil && after != nil && *after > *before
+			if len(f) > 6 && f[6] == "cut" && rc != nil && *rc != 0 && !oom {
+				report = &protocol.ExecReport{ExecID: f[0], State: protocol.ExecStateFailed, Detail: ptr(CutDetail)}
+				break
+			}
 			report = &protocol.ExecReport{ExecID: f[0], State: protocol.ExecStateExited, ExitCode: rc, OOMKilled: ptr(oom)}
 			if oom {
 				report.Detail = ptr("the kernel's OOM killer ended it: the lease's memory was too small")
@@ -1033,6 +1051,38 @@ func (e *Execs) WhenIdle(ctx context.Context, leaseID, container string, act fun
 	}
 	l.replace(act)
 	return nil
+}
+
+func (e *Execs) startsBy(n int) { e.mu.Lock(); e.starting += n; e.mu.Unlock() }
+
+// Starting reports whether a START is under way, or may yet begin its command
+// as docker did not answer it. Asked before Running, so that a start is seen by
+// one of the two (qits-5199).
+func (e *Execs) Starting() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.starting > 0 || e.d.Now().Before(e.late)
+}
+
+// Running is the commands that run in container, read there; marked when cut.
+func (e *Execs) Running(ctx context.Context, container string, cut bool) ([]string, error) {
+	mark := ""
+	if cut {
+		mark = "cut"
+	}
+	ran := e.d.Docker.RunWithin(ctx, e.execArgv(container, false, []string{"sh", "-c", Runs, "qits-exec", e.d.Base, mark}), e.look)
+	var ids []string
+	done := false
+	for _, line := range linesOf(ran) {
+		if id, ok := strings.CutPrefix(line, "runs "); ok {
+			ids = append(ids, id)
+		}
+		done = done || line == "done"
+	}
+	if !ran.OK() || !done {
+		return ids, fmt.Errorf("docker did not say: %s", ran.Detail())
+	}
+	return ids, nil
 }
 
 type run struct {

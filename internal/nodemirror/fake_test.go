@@ -227,9 +227,11 @@ type fixture struct {
 	mu       sync.Mutex
 	seq      int
 	// clock is the area's Now while set; kicked the leases it kicked; askAgain its Options.AskAgain.
-	clock    time.Time
-	kicked   []runner.LeaseID
-	askAgain time.Duration
+	clock  time.Time
+	kicked []runner.LeaseID
+	// kickedAll is how often it kicked every lease.
+	kickedAll int
+	askAgain  time.Duration
 	// dockerPulls has the area pull with docker itself, so a pull is among the fake's calls.
 	dockerPulls bool
 	a           *nodemirror.Area
@@ -292,6 +294,9 @@ func (f *fixture) kick(ids ...runner.LeaseID) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.kicked = append(f.kicked, ids...)
+	if len(ids) == 0 {
+		f.kickedAll++
+	}
 }
 
 func (f *fixture) kicks() []runner.LeaseID {

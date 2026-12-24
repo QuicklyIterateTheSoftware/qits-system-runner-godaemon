@@ -99,6 +99,25 @@ without a project sees the shared files, as before.
 - A short helper container makes the paths before the first lease of a project.
 - The volume outlives its leases and every purge. The decommission removes it.
 
+## Replacing the node mirror
+
+A release command reads its git, artifacts and images through the node mirror and cannot resume a download. So a healthy
+mirror is stopped only when no release command runs on the node (qits-5199, `internal/nodemirror/hold.go`). This holds for
+a new image or configuration, a reset, and switching the mirror off.
+
+- **The hold:** once the new image is on the node, no new release command starts (`REFUSED`, which qits-release reads as a
+  wait), and no new build of the shared image builder. What runs keeps the old mirror. Workspaces, agents and release
+  containers go on. The runner looks again every 15 seconds.
+- **What counts as running:** read in the release containers, the preparer among them, so it is right after a restart of the
+  runner too. A command that is starting, a running image build lease, and a container that docker says nothing about count.
+- **The limit is 10 minutes** (`HoldMax`). Then the mirror goes anyway. The commands that still run are marked first, with a
+  file `cut` in their directory. A marked command that fails is reported `FAILED` with "the node mirror was replaced while it
+  ran", and qits-release runs it again. Exit code 0, a cancel and an out-of-memory kill are reported as always.
+- **At once:** the first start of a mirror, and the replacement of one that is not healthy.
+- **The end of the hold:** the mirror is gone, or no longer has to go. After 11 minutes the clock ends it, whatever docker or
+  the runner does. A restart of the runner begins it anew.
+- **To see it:** the log says when it begins, what for, and how long it took; the `nodeMirror` health check has `hold`.
+
 ## The update of nodes-agent
 
 The runner keeps the agent of the network `nodes` current on its node (qits-5018, `internal/edge/nodesagent*.go`), beside

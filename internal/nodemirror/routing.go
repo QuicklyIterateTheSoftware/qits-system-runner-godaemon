@@ -467,7 +467,12 @@ func (a *Area) Artifacts(kind names.NodeArtifacts) map[string]string {
 }
 
 // ReleaseWaits is the leases port: why a release command waits for the mirror now.
-func (a *Area) ReleaseWaits() string { return a.ReleaseWaitsFor(a.current()) }
+func (a *Area) ReleaseWaits() string {
+	if a.holding() {
+		return HoldWaits
+	}
+	return a.ReleaseWaitsFor(a.current())
+}
 
 func (a *Area) current() *protocol.NodeMirror {
 	a.mu.Lock()

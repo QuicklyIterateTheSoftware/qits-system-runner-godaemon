@@ -48,6 +48,7 @@ import (
 //   - A replacement's image is on the node before the old mirror is touched
 //     (qits-5049): it is pulled beside the passes, which go on looking at and
 //     routing the old mirror, and one that cannot be had leaves it as it is.
+//   - A healthy mirror is stopped once no release command runs (qits-5199, hold.go).
 //
 // Converge runs on the node/mirror lane and on the area's own look ticker,
 // one at a time (its own lock, which no lease lane takes). What leases read
@@ -277,7 +278,9 @@ type Area struct {
 	waited          bool
 	engine          *int
 	// asked is what docker answered a lease not made yet, by lease id (qits-4677).
-	asked map[string]*asking
+	asked    map[string]*asking
+	commands Commands
+	hold     hold
 
 	// converge-only state
 	refused       *protocol.NodeMirror
@@ -499,10 +502,11 @@ func (a *Area) convergeLocked(ctx context.Context) {
 	guard("reset its node mirror", func() { a.reset(ctx, resets) })
 	guard("reconcile its node mirror", func() { a.reconcile(ctx, cfg) })
 	guard("write its node's routing", func() { a.route(ctx, cfg) })
+	guard("end its node mirror's hold", a.endHold)
 	a.plane.Recache()
 	// qits-4030: a release container that waited for the mirror's git is made now
 	a.mu.Lock()
-	kick := a.waited && a.gitWaitsLocked(a.config) == ""
+	kick := a.waited && a.gitWaitsLocked(a.config) == "" && !a.holdingLocked()
 	if kick {
 		a.waited = false
 	}
@@ -616,7 +620,9 @@ func (a *Area) reset(ctx context.Context, asked protocol.NodeMirrorResets) {
 
 func (a *Area) resetOption(ctx context.Context, option, volume string, generation, before int64,
 	now protocol.NodeMirrorResets) {
-	a.log.Info(fmt.Sprintf("system-runner resets its node %s: generation %d asked, %d applied", option, generation, before))
+	if a.resetWarned != generation {
+		a.log.Info(fmt.Sprintf("system-runner resets its node %s: generation %d asked, %d applied", option, generation, before))
+	}
 	if notDone := a.resetVolume(ctx, volume); notDone != "" {
 		if a.resetWarned != generation {
 			a.resetWarned = generation
@@ -657,6 +663,9 @@ func (a *Area) resetVolume(ctx context.Context, volume string) string {
 	}
 	if held := a.heldBy(ctx, volume); held != "" {
 		return held
+	}
+	if waits := a.mayStop(ctx, seen); waits != "" {
+		return waits
 	}
 	if routed := a.unroute(ctx); routed != "" && !a.stopped(seen, routed) {
 		return routed
@@ -735,10 +744,16 @@ func (a *Area) reconcile(ctx context.Context, cfg protocol.NodeMirror) {
 		a.refused = nil
 	}
 	seen := a.Mirror(ctx)
+	if seen.Presence == buildplane.Unknown && a.holding() {
+		a.hold.asked = true // docker did not answer: nothing is known to have changed
+	}
 	if !cfg.Any() || why != "" {
 		a.settle()
 		a.setBuilt(nil)
 		if seen.Presence == buildplane.Present {
+			if a.mayStop(ctx, seen) != "" {
+				return
+			}
 			a.log.Info(fmt.Sprintf("system-runner removes its node mirror %s: the option is off", a.container))
 			if routed := a.unroute(ctx); routed != "" && !a.stopped(seen, routed) {
 				a.log.Warn("system-runner keeps its node mirror until its routing is gone: " + routed)
@@ -795,12 +810,15 @@ func (a *Area) reconcile(ctx context.Context, cfg protocol.NodeMirror) {
 			a.startStopped(ctx, seen)
 			return
 		}
-		a.settle()
+		if a.mayStop(ctx, seen) != "" {
+			return
+		}
 		a.log.Info(fmt.Sprintf("system-runner replaces its node mirror: stamp %s, configured %s", seen.Stamp, built.Stamp))
 		if routed := a.unroute(ctx); routed != "" && !a.stopped(seen, routed) {
 			a.log.Warn("system-runner keeps its node mirror until its routing is gone: " + routed)
 			return
 		}
+		a.settle() // not before: one that stays is routed on
 		if !a.remove(ctx) {
 			return
 		}
@@ -1084,6 +1102,11 @@ func (a *Area) createVolume(ctx context.Context, volume, purpose string) bool {
 }
 
 func (a *Area) remove(ctx context.Context) bool {
+	if a.hold.overdue {
+		cut, cancel := context.WithTimeout(ctx, CutWithin)
+		a.commands.Cut(cut)
+		cancel()
+	}
 	argv, err := a.docker.Argv.StopByReference(a.container, 10)
 	if stopped := a.run(ctx, argv, err); !stopped.OK() && !names.Absent(stopped.Detail()) {
 		a.log.Warn("system-runner could not stop its node mirror: " + stopped.Detail())
@@ -1093,6 +1116,7 @@ func (a *Area) remove(ctx context.Context) bool {
 		a.log.Warn("system-runner could not remove its node mirror: " + gone.Detail())
 		return false
 	}
+	a.hold.asked = false
 	return true
 }
 

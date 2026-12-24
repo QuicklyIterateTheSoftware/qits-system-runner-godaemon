@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 
 	"qits.wohlben.eu/qits-system-golib/protocol"
 
@@ -51,6 +52,9 @@ func (a *Area) Check(ctx context.Context, cfg *protocol.NodeMirror) runner.Check
 			detail += ", not in the builder's toml"
 		}
 	}
+	if hold, ok := data["hold"].(map[string]any); ok {
+		detail += fmt.Sprintf(", to be stopped since %s, no release command starts while %s", hold["since"], hold["waits"])
+	}
 	return runner.CheckResult{OK: true, Detail: detail, Data: data}
 }
 
@@ -59,7 +63,8 @@ func (a *Area) Check(ctx context.Context, cfg *protocol.NodeMirror) runner.Check
 // {git, artifacts}: the last probe of each part, reached, unreachable or
 // unknown (timed out). routing is mirror, githost, unreachable, unwritten, or
 // unknown (timed out) while the last git probe timed out and the file names
-// no mirror.
+// no mirror. While release commands wait for the mirror's end there is hold
+// {since, waits}: since when, and what for.
 func (a *Area) Report(ctx context.Context, cfg *protocol.NodeMirror) map[string]any {
 	seen := a.Mirror(ctx)
 	wanted := off()
@@ -118,6 +123,9 @@ func (a *Area) Report(ctx context.Context, cfg *protocol.NodeMirror) map[string]
 	}
 	data["probe"] = map[string]any{"git": nilIfEmpty(a.gitReach.last), "artifacts": nilIfEmpty(a.artifactsReach.last)}
 	data["resets"] = map[string]any{"git": applied.Git, "artifacts": applied.Artifacts, "images": applied.Images}
+	if a.holdingLocked() {
+		data["hold"] = map[string]any{"since": a.hold.since.UTC().Format(time.RFC3339), "waits": a.hold.waits}
+	}
 	return data
 }
 
