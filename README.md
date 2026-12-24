@@ -106,7 +106,7 @@ its older duty, qits-node-tunnel. Every 5 minutes it asks the nodes' control ser
 
 - **When:** only when the agent's *build* changes. A release that does not change the agent has the same build and
   restarts nothing. The control service lets one node after the other, the platform host last, and stops at the first
-  failure (`docs/contract.md`, section 11, of nodes-control-goservice).
+  failure (`docs/contract.md`, section 12, of nodes-control-goservice).
 - **How:** a privileged helper of the runner's own image checks the program against its SHA-256, swaps it with its systemd
   unit and restarts it. When it does not stay up for 10 seconds, the old ones are put back.
 - **Not reported:** when the new agent stays up but does not reach the control service, the old one is put back after 2

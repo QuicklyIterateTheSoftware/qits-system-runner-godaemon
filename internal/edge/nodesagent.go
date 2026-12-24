@@ -19,7 +19,7 @@ import (
 // The node's nodes-agent follows the released one (qits-5018), as qits-node-tunnel does, with these differences:
 //
 //   - The control service of the nodes says when: it lets one node update after the other, the platform host last, and
-//     stops at the first failure. Its contract is docs/contract.md, section 11, of nodes-control-goservice.
+//     stops at the first failure. Its contract is docs/contract.md, section 12, of nodes-control-goservice.
 //   - What counts is the program's build, which a release that does not change the agent leaves as it was.
 //   - The systemd unit is swapped with the program.
 //   - An agent that stays up but does not reach the control service is put back too, if the one before it did, and only
