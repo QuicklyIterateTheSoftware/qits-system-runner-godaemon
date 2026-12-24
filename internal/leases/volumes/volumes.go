@@ -14,7 +14,7 @@
 //     labelled qits.system.runner=<id> and qits.system.runner.work-key=<workKey>,
 //     kept when its lease ends and removed only on a purge or at decommission;
 //   - a project's session volume (qits-4739), over the session files below
-//     /claude-home (slots.SessionFiles) of every WORKSPACE and DESK lease that
+//     /claude-home (slots.SessionFiles) of every WORKSPACE lease that
 //     names the project: qits-system-runner-sessions-<project>-<id8>, labelled
 //     qits.system.runner=<id> and qits.system.runner.project=<project>. It is
 //     no work volume: it outlives its leases and every purge, and goes only at

@@ -10,7 +10,7 @@ import (
 )
 
 // Java: SlotPolicyGoldenTest. The docker create argv of every WORKSPACE and
-// DESK lease shape, and of RELEASE per spec environment and node mirror state,
+// lease shape, and of RELEASE per spec environment and node mirror state,
 // compared byte for byte with the Java runner's recordings (testdata, copied
 // from system-runner/src/test/resources/golden). Record again with
 // QITS_GOLDEN_RECORD=1 and review the diff.
@@ -81,7 +81,7 @@ func TestTheAgentTypesCreateExactlyTheRecordedArgv(t *testing.T) {
 	envs := []named{{"plain", plainEnv()}, {"platform-addresses", platformEnv()}, {"forged-node-goproxy", forged}}
 	mirrors := []named{{"mirror-off", map[string]string{}}, {"mirror-on", nodeArtifacts("172.30.0.1")}}
 	var out strings.Builder
-	for _, typ := range []protocol.SlotType{protocol.SlotWorkspace, protocol.SlotDesk} {
+	for _, typ := range agentTypes {
 		p := Of(typ)
 		for _, e := range envs {
 			for _, m := range mirrors {
@@ -97,7 +97,7 @@ func TestTheAgentTypesCreateExactlyTheRecordedArgv(t *testing.T) {
 // mounted writable below /claude-home, and is otherwise the lease it was.
 func TestAnAgentLeaseWithAProjectCreatesExactlyTheRecordedArgv(t *testing.T) {
 	var out strings.Builder
-	for _, typ := range []protocol.SlotType{protocol.SlotWorkspace, protocol.SlotDesk} {
+	for _, typ := range agentTypes {
 		p := Of(typ)
 		s := protocol.LeaseSpec{Image: registry + strings.ToLower(string(typ)) + ":1", Env: plainEnv(), User: ptr("1000"),
 			Limits: limits(), Project: ptr(project)}
@@ -113,12 +113,12 @@ func TestAnAgentLeaseWithAProjectCreatesExactlyTheRecordedArgv(t *testing.T) {
 }
 
 func TestAProjectIsAnAgentLeasesAlone(t *testing.T) {
-	for _, typ := range []protocol.SlotType{protocol.SlotWorkspace, protocol.SlotDesk, protocol.SlotRelease} {
+	for _, typ := range []protocol.SlotType{protocol.SlotWorkspace, protocol.SlotRelease} {
 		s := specU(imageOf(typ), envOf(typ), "1001")
 		s.Project = ptr(project)
 		why := refusal(Of(typ), entry(typ, s, keyOf(typ)), images)
 		if typ == protocol.SlotRelease {
-			eq(t, "project "+project+" is a WORKSPACE or DESK lease's alone, not a RELEASE lease's", why)
+			eq(t, "project "+project+" is a WORKSPACE lease's alone, not a RELEASE lease's", why)
 			continue
 		}
 		eq(t, "", why)

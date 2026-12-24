@@ -86,7 +86,7 @@ stamped version; a bare start exits 2).
 
 ## Session files per project
 
-Every WORKSPACE and DESK lease of a node mounts one credential volume at
+Every WORKSPACE lease of a node mounts one credential volume at
 `/claude-home`: the sign-in, the settings and the plugins are shared. The
 session files are not, when the lease names its `project` (qits-4739). The
 runner then keeps a volume per project, `qits-system-runner-sessions-<project>-<id8>`,

@@ -541,10 +541,10 @@ func TestNothingIsEndedWhileACommandRunsOrInALeaseThatIsNoReleaseLease(t *testin
 		h.writeFile(gofile, "")
 		h.awaitEnd("runs")
 		rel, _ := h.entry(l1)
-		desk := rel
-		desk.SlotType = protocol.SlotDesk
-		desk.WorkVolume = ptr("desk-1")
-		h.put(desk)
+		ws := rel
+		ws.SlotType = protocol.SlotWorkspace
+		ws.WorkVolume = ptr("ws-1")
+		h.put(ws)
 		if h.clearing() == "" || !alive(left) {
 			t.Fatal("no release lease")
 		}

@@ -73,17 +73,17 @@ func TestThePatternsAreTheDossiersExactly(t *testing.T) {
 }
 
 func TestARetiredRunnersOwnNamesAreAllowedForTheirKindOnly(t *testing.T) {
-	if !LegacyAllowed(protocol.SlotWorkspace, ptr(oldWS)) || !LegacyAllowed(protocol.SlotDesk, ptr(oldDesk)) ||
-		LegacyAllowed(protocol.SlotWorkspace, ptr(oldDesk)) || LegacyAllowed(protocol.SlotDesk, ptr(oldWS)) {
+	if !LegacyAllowed(protocol.SlotWorkspace, ptr(oldWS)) || LegacyAllowed(protocol.SlotWorkspace, ptr(oldDesk)) ||
+		LegacyAllowed("DESK", ptr(oldDesk)) {
 		t.Fatal("kinds")
 	}
 	if _, r := LegacyRefusal(adoptEntry(protocol.SlotWorkspace, ptr(oldWS), ptr(oldWS))); r {
 		t.Fatal("ws")
 	}
-	if _, r := LegacyRefusal(adoptEntry(protocol.SlotDesk, ptr(oldDesk), ptr(oldDesk))); r {
-		t.Fatal("desk")
+	if !LegacyPurgeable(oldDesk) {
+		t.Fatal("a purge may still name a retired desk's volume")
 	}
-	plain := adoptEntry(protocol.SlotDesk, nil, nil)
+	plain := adoptEntry(protocol.SlotWorkspace, nil, nil)
 	plain.Adopt = nil
 	if _, r := LegacyRefusal(plain); r {
 		t.Fatal("no adopt, nothing to refuse")
@@ -97,7 +97,7 @@ func TestEverythingElseIsRefusedAsAdoptNameNotAllowed(t *testing.T) {
 		"qits-workspaces-runner-ws-17-8D45FD1D", "qits-workspaces-runner-ws--8d45fd1d", "x-qits-workspaces-runner-ws-17-8d45fd1d",
 		"qits-projects-desk-runner-dot-claude-1a2b3c4d", "qits-projects-desk-runner-desk-" + strings.ToUpper(uuid) + "-1a2b3c4d",
 		"postgres", ""} {
-		if LegacyAllowed(protocol.SlotWorkspace, ptr(name)) || LegacyAllowed(protocol.SlotDesk, ptr(name)) {
+		if LegacyAllowed(protocol.SlotWorkspace, ptr(name)) {
 			t.Fatal(name)
 		}
 		for _, e := range []protocol.LeaseEntry{adoptEntry(protocol.SlotWorkspace, ptr(name), ptr(oldWS)), adoptEntry(protocol.SlotWorkspace, ptr(oldWS), ptr(name))} {

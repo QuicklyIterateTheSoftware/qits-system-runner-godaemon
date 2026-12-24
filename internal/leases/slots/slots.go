@@ -8,22 +8,25 @@
 // socket, a host path or another tenant's volume. The table (README "Slot
 // policies"):
 //
-//	                   WORKSPACE                DESK                  RELEASE
-//	image prefix       Ack.slotImages.workspace Ack.slotImages.desk   Ack.slotImages.release, a directory
-//	user               spec, never 0            spec, never 0         spec, never 0
-//	/claude-home       credential volume, rw    credential volume, rw never
-//	session files      the project's, rw        the project's, rw     never
-//	/workspace         work volume              work volume           work volume
-//	work volume        ws-<rowId>               desk-<deskId>         rel-<request>
-//	caches             m2, pnpm                 m2, pnpm              none
-//	/run/qits-node     node-git volume          node-git volume       never
-//	artifacts          artifacts.env there      artifacts.env there   the node's in the spec env
-//	networks           the lease network        the lease network     the lease network
-//	BUILDKIT_HOST      never                    never                 never
-//	command            the image's              the image's           StepWrapper, or HoldWrapper
-//	cap-drop / nnp     no / no                  no / no               yes / yes
-//	--init             yes                      yes                   yes
-//	restart            no                       unless-stopped        no
+//	                   WORKSPACE                RELEASE
+//	image prefix       Ack.slotImages.workspace Ack.slotImages.release, a directory
+//	user               spec, never 0            spec, never 0
+//	/claude-home       credential volume, rw    never
+//	session files      the project's, rw        never
+//	/workspace         work volume              work volume
+//	work volume        ws-<rowId>               rel-<request>
+//	caches             m2, pnpm                 none
+//	/run/qits-node     node-git volume          never
+//	artifacts          artifacts.env there      the node's in the spec env
+//	networks           the lease network        the lease network
+//	BUILDKIT_HOST      never                    never
+//	command            the image's              StepWrapper, or HoldWrapper
+//	cap-drop / nnp     no / no                  yes / yes
+//	--init             yes                      yes
+//	restart            no                       no
+//
+// The DESK type is retired (qits-4856): a lease of it is refused as an unknown
+// type. The desk runs in a WORKSPACE lease.
 //
 // The session files (SessionFiles, sessions.go) are the paths below
 // /claude-home that a session writes. They come from the session volume of the
@@ -139,7 +142,7 @@ const (
 // Policy is one row of the table. Compare policies by pointer: the six
 // values below are the only ones.
 type Policy struct {
-	// Name is the Java enum constant's name: WORKSPACE, DESK, RELEASE,
+	// Name is the Java enum constant's name: WORKSPACE, RELEASE,
 	// PREPARER, IMAGE_BUILD, IMAGE_BUILD_GIT.
 	Name                 string
 	Type                 protocol.SlotType
@@ -164,9 +167,6 @@ func (p *Policy) String() string { return p.Name }
 var (
 	Workspace = &Policy{Name: "WORKSPACE", Type: protocol.SlotWorkspace, CredentialHome: true, WorkVolume: true,
 		Caches: []Cache{M2, PNPM}, Init: true, NodeGit: true, WorkKeyPrefix: "ws-", NodeArtifacts: names.ArtifactsSpec}
-	Desk = &Policy{Name: "DESK", Type: protocol.SlotDesk, CredentialHome: true, WorkVolume: true,
-		Caches: []Cache{M2, PNPM}, Init: true, RestartUnlessStopped: true, NodeGit: true, WorkKeyPrefix: "desk-",
-		NodeArtifacts: names.ArtifactsSpec}
 	Release = &Policy{Name: "RELEASE", Type: protocol.SlotRelease, WorkVolume: true, CapDropAll: true,
 		NoNewPrivileges: true, Init: true, WorkKeyPrefix: protocol.ReleaseWorkKeyPrefix, Step: true,
 		NodeArtifacts: names.ArtifactsLeaseNetwork}
@@ -202,8 +202,6 @@ func Of(t protocol.SlotType) *Policy {
 	switch t {
 	case protocol.SlotWorkspace:
 		return Workspace
-	case protocol.SlotDesk:
-		return Desk
 	case protocol.SlotRelease:
 		return Release
 	case protocol.SlotImageBuild:
@@ -329,7 +327,7 @@ func (p *Policy) Refusal(entry protocol.LeaseEntry, images protocol.SlotImages) 
 	if spec.Project != nil {
 		// never ignored: whoever names a project counts on its session files being kept apart
 		if !p.CredentialHome {
-			return "project " + *spec.Project + " is a WORKSPACE or DESK lease's alone, not a " + t + " lease's", true
+			return "project " + *spec.Project + " is a WORKSPACE lease's alone, not a " + t + " lease's", true
 		}
 		if !names.ProjectID.MatchString(*spec.Project) {
 			return "a " + t + " lease's project must be " + names.ProjectIDPattern + ", not " + *spec.Project, true

@@ -16,7 +16,7 @@
 //   - the login probe: qits-system-runner-login-probe-<id8>, and so on.
 //
 // Spelled here, not through identity.NodeName, which caps its purpose at 41
-// characters: "lease-<uuid>" is 42 and "work-desk-<uuid>" 46. The spelling is
+// characters: "lease-<uuid>" is 42 and a retired desk's "work-desk-<uuid>" 46. The spelling is
 // NodeName's exactly, and every id passes ID first.
 package names
 
@@ -104,7 +104,7 @@ func ArtifactsVariables() []string {
 type NodeArtifacts int
 
 const (
-	// ArtifactsSpec is the spec's environment as it is (WORKSPACE, DESK).
+	// ArtifactsSpec is the spec's environment as it is (WORKSPACE).
 	ArtifactsSpec NodeArtifacts = iota
 	// ArtifactsLeaseNetwork is the node's values in the environment while they
 	// are reached from the lease network (RELEASE).

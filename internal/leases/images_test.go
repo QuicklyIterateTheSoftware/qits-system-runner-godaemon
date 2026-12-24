@@ -92,11 +92,11 @@ func TestAnImageBuildLeaseOnTheLeaseAndBuildNetworksIsNotStaleForItsNetwork(t *t
 	}
 }
 
-func TestOffTheLeaseNetworkIsOnlyAWorkspaceOrDeskOnOtherNetworksDockerNamed(t *testing.T) {
+func TestOffTheLeaseNetworkIsOnlyATypeThisRunnerRunsOnOtherNetworksDockerNamed(t *testing.T) {
 	on := func(slot string, networks ...string) containers.Seen {
 		return containers.Seen{ID: "c1", LeaseID: l1, Status: "running", SlotType: slot, SpecHash: h1, Mounts: "m", Networks: networks}
 	}
-	for _, typ := range []string{"WORKSPACE", "DESK"} {
+	for _, typ := range []string{"WORKSPACE", "RELEASE"} {
 		if !offLeaseNetwork(on(typ, "bridge"), leaseNet) || !offLeaseNetwork(on(typ, "bridge", "qits-private"), leaseNet) {
 			t.Fatal(typ)
 		}
@@ -104,8 +104,8 @@ func TestOffTheLeaseNetworkIsOnlyAWorkspaceOrDeskOnOtherNetworksDockerNamed(t *t
 			t.Fatal(typ)
 		}
 	}
-	if offLeaseNetwork(on("CI", "bridge", "qits-buildkitd-r1"), leaseNet) || offLeaseNetwork(on("", "bridge"), leaseNet) {
-		t.Fatal("a removed CI container or one of no type is never counted")
+	if offLeaseNetwork(on("CI", "bridge", "qits-buildkitd-r1"), leaseNet) || offLeaseNetwork(on("DESK", "bridge"), leaseNet) || offLeaseNetwork(on("", "bridge"), leaseNet) {
+		t.Fatal("a removed CI or DESK container or one of no type is never counted")
 	}
 }
 

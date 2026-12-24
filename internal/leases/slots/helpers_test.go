@@ -14,7 +14,7 @@ import (
 const (
 	registry    = "registry.qits.example.eu/qits/"
 	wsImage     = registry + "workspace:2026.1023.1"
-	deskImage   = registry + "project-agent:2026.1023.1"
+	otherImage  = registry + "project-agent:2026.1023.1"
 	relImage    = registry + "build-images/ci-slot:2026.1207.1"
 	releaseKey  = "rel-qrels-rr-1"
 	project     = "0b7c1f0e-3f54-4f0e-9a55-0d5c2f6c9e11"
@@ -26,7 +26,7 @@ const (
 )
 
 var (
-	images = protocol.SlotImages{Workspace: ptr(registry + "workspace"), Desk: ptr(registry + "project-agent"),
+	images = protocol.SlotImages{Workspace: ptr(registry + "workspace"),
 		Release: ptr(registry + "build-images")}
 	mounts    = Mounts{WorkVolume: "qits-system-runner-work-ws-42-1a2b3c4d", Credential: "qits_shared_dot_claude", M2: "qits_shared_m2", PNPM: "qits_shared_pnpm"}
 	allMounts = mounts
@@ -88,8 +88,6 @@ func imageOf(t protocol.SlotType) string {
 	switch t {
 	case protocol.SlotWorkspace:
 		return wsImage
-	case protocol.SlotDesk:
-		return deskImage
 	}
 	return relImage
 }
@@ -98,8 +96,6 @@ func keyOf(t protocol.SlotType) *string {
 	switch t {
 	case protocol.SlotWorkspace:
 		return ptr("ws-42")
-	case protocol.SlotDesk:
-		return ptr("desk-7")
 	}
 	return ptr(releaseKey)
 }

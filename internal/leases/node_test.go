@@ -35,14 +35,12 @@ const (
 	registry     = "registry.example:5000/qits/"
 	wsImage      = registry + "workspace:2026.1023.1"
 	wsNext       = registry + "workspace:2026.1024.1"
-	deskImage    = registry + "project-agent:2026.1023.1"
 	releaseImage = registry + "build-images/ci-slot:2026.1207.1"
 	leaseNet     = "qits-system-runner-leases-r1"
 	h1, h2       = "sha256-hash-one", "sha256-hash-two"
 	rr           = "rel-qrels-rr-1"
 	l1           = "8273c743-e0bb-4d93-90d4-391aa10d9151"
 	l2           = "5ca0e7e9-7dd8-4128-bbdd-58aa40d9b397"
-	deskID       = "9d6f1c2a-1b2c-4d5e-8f90-0a1b2c3d4e5f"
 	dotClaude    = "qits-system-runner-dot-claude-r1"
 	m2           = "qits-system-runner-m2-r1"
 	pnpm         = "qits-system-runner-pnpm-r1"
@@ -50,7 +48,7 @@ const (
 	releaseWork  = "qits-system-runner-release-work-r1"
 )
 
-var slotImages = protocol.SlotImages{Workspace: str(registry + "workspace"), Desk: str(registry + "project-agent"),
+var slotImages = protocol.SlotImages{Workspace: str(registry + "workspace"),
 	Release: str(registry + "build-images")}
 
 type ctr struct {
@@ -564,11 +562,6 @@ func spec(image string) *protocol.LeaseSpec {
 func workspace(id, hash string) protocol.LeaseEntry {
 	return protocol.LeaseEntry{LeaseID: id, SlotType: protocol.SlotWorkspace, Desired: protocol.DesiredRunning,
 		Spec: spec(wsImage), SpecHash: str(hash), WorkVolume: str("ws-42")}
-}
-
-func desk(id, hash string) protocol.LeaseEntry {
-	return protocol.LeaseEntry{LeaseID: id, SlotType: protocol.SlotDesk, Desired: protocol.DesiredRunning,
-		Spec: spec(deskImage), SpecHash: str(hash), WorkVolume: str("desk-" + deskID)}
 }
 
 func release(id, hash string) protocol.LeaseEntry {

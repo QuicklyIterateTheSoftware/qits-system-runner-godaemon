@@ -25,7 +25,7 @@ const (
 func sessionsFixture(t *testing.T, engine string) *fixture {
 	t.Helper()
 	fx := newFixture(t)
-	fx.node.image(wsImage, wsNext, deskImage, releaseImage)
+	fx.node.image(wsImage, wsNext, releaseImage)
 	fx.node.script("version", 0, engine+"\n", "")
 	fx.d.launcher.sessions.helpers.Suffix = func() string { return "a1b2c3" }
 	return fx

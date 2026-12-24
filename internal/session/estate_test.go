@@ -92,8 +92,8 @@ func TestAnEstateThatCannotSayWhichLeasesItHasIsRefusedWhole(t *testing.T) {
 		`{"type":"estate","leases":{}}`,
 		`{"type":"estate","leases":[],"purges":"all"}`,
 		string(estateWith(goodLease, `null`)),
-		string(estateWith(goodLease, `{"slotType":"DESK","desired":"RUNNING"}`)),
-		string(estateWith(goodLease, `{"leaseId":" ","slotType":"DESK","desired":"RUNNING"}`)),
+		string(estateWith(goodLease, `{"slotType":"WORKSPACE","desired":"RUNNING"}`)),
+		string(estateWith(goodLease, `{"leaseId":" ","slotType":"WORKSPACE","desired":"RUNNING"}`)),
 	} {
 		if f, err := readFrame([]byte(raw)); err == nil {
 			t.Errorf("%s: %#v", raw, f)

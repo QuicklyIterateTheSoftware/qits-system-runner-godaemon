@@ -3,7 +3,7 @@ package slots
 import "qits.wohlben.eu/qits-integrations-golib/docker"
 
 // A project's session files (qits-4739). Every agent of the node shares the
-// credential volume at /claude-home. A WORKSPACE or DESK lease that names its
+// credential volume at /claude-home. A WORKSPACE lease that names its
 // project gets that project's session volume mounted over the paths below, so
 // it does not see what the agents of other projects wrote.
 

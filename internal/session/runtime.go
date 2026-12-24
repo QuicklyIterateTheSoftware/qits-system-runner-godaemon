@@ -532,7 +532,6 @@ func NormalizeAck(a protocol.Ack) protocol.Ack {
 		return p
 	}
 	a.SlotImages.Workspace = blank(a.SlotImages.Workspace)
-	a.SlotImages.Desk = blank(a.SlotImages.Desk)
 	a.SlotImages.Release = blank(a.SlotImages.Release)
 	a.ProbeImage = blank(a.ProbeImage)
 	return a

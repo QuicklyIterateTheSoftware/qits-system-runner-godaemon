@@ -324,8 +324,8 @@ func TestATokenEndpointThatIsDownIsRetriedForever(t *testing.T) {
 }
 
 func TestNormalizeAckReadsBlankPrefixesAsNone(t *testing.T) {
-	a := NormalizeAck(protocol.Ack{SlotImages: protocol.SlotImages{Workspace: protocol.Ptr(""), Desk: protocol.Ptr(" "), Release: protocol.Ptr("r/x")}})
-	if a.SlotImages.Workspace != nil || a.SlotImages.Desk != nil || *a.SlotImages.Release != "r/x" {
+	a := NormalizeAck(protocol.Ack{SlotImages: protocol.SlotImages{Workspace: protocol.Ptr(" "), Release: protocol.Ptr("r/x")}})
+	if a.SlotImages.Workspace != nil || *a.SlotImages.Release != "r/x" {
 		t.Fatalf("%+v", a.SlotImages)
 	}
 }

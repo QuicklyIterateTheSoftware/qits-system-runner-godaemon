@@ -18,6 +18,7 @@ var (
 	// LegacyWorkspace is qits-workspaces-runner-daemon's workspace container and volume.
 	LegacyWorkspace = regexp.MustCompile(`^qits-workspaces-runner-ws-[0-9]+-[0-9a-f]{8}$`)
 	// LegacyDesk is qits-projects-desk-runner-daemon's desk container and volume.
+	// No lease adopts one any more; a purge may still name such a volume (LegacyPurgeable).
 	LegacyDesk = regexp.MustCompile(`^qits-projects-desk-runner-desk-[0-9a-f-]{36}-[0-9a-f]{8}$`)
 )
 
@@ -27,8 +28,6 @@ func LegacyPattern(t protocol.SlotType) *regexp.Regexp {
 	switch t {
 	case protocol.SlotWorkspace:
 		return LegacyWorkspace
-	case protocol.SlotDesk:
-		return LegacyDesk
 	}
 	return nil
 }

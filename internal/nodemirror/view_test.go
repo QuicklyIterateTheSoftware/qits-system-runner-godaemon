@@ -142,7 +142,7 @@ func TestADockerThatCannotSayWhetherTheVolumeIsThereGivesThePreparerNothing(t *t
 
 func TestNoOtherTypeEverSeesTheMirror(t *testing.T) {
 	f := newView(t)
-	for _, policy := range []*slots.Policy{slots.ImageBuild, slots.Workspace, slots.Desk} {
+	for _, policy := range []*slots.Policy{slots.ImageBuild, slots.Workspace} {
 		eq(t, slots.NodeGitNone, policy.NodeGitObjects(), policy.Name)
 		env, views := f.a.GitObjects(policy, request(repo))
 		none(t, env, views, policy.Name)
@@ -177,7 +177,7 @@ func TestAContainerThatWouldSeeTheMirrorsObjectsWaitsWhileGitIsNotRouted(t *test
 func TestNothingWaitsThatWouldNotSeeTheMirrorsObjectsAnyway(t *testing.T) {
 	f := newView(t)
 	eq(t, "", f.a.GitWaits(slots.Release, request(nil)), "no repository")
-	for _, policy := range []*slots.Policy{slots.ImageBuild, slots.Workspace, slots.Desk} {
+	for _, policy := range []*slots.Policy{slots.ImageBuild, slots.Workspace} {
 		eq(t, "", f.a.GitWaits(policy, request(repo)), policy.Name)
 	}
 	f.fake.Answer("version", 0, "25.0.3\n", "")

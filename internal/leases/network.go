@@ -20,7 +20,7 @@ const ICCOption = "com.docker.network.bridge.enable_icc"
 // platformNames are the build plane's platform names, never the runner's to create.
 var platformNames = map[string]bool{"qits-buildkitd": true, "qits-buildkitd-state": true}
 
-// Network is the network WORKSPACE and DESK leases (and every other type this
+// Network is the network WORKSPACE leases (and every other type this
 // runner runs) start on (qits-2269): qits-system-runner-leases-<id8>, a
 // user-defined bridge of the runner's own, so docker writes its embedded
 // resolver into a lease's resolv.conf from the first instant. A read-only

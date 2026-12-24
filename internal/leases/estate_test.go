@@ -302,9 +302,9 @@ func TestALeaseNetworkThatCannotBeMadeFailsTheLeaseWithDockersWordsAndNeverFalls
 
 func TestALeaseNetworkDockerCannotSayAboutKeepsTheLeaseWaitingWithDockersWords(t *testing.T) {
 	fx := newFixture(t)
-	fx.node.image(deskImage)
+	fx.node.image(wsImage)
 	fx.node.script("network-inspect+"+leaseNet, 1, "", "Cannot connect to the Docker daemon at unix:///x")
-	o := fx.converge(desk(l2, h1))
+	o := fx.converge(workspace(l2, h1))
 	if o.State != protocol.LeaseStarting || !o.Silent || !strings.Contains(detail(o), "docker could not say whether "+leaseNet+" exists") ||
 		!strings.Contains(detail(o), "Cannot connect to the Docker daemon") || len(fx.runsOf(lease(l2))) > 0 {
 		t.Fatalf("%+v %s", o, detail(o))
@@ -335,10 +335,10 @@ func (f *firstRun) EnsureFirstRun(_ context.Context, _ docker.ContainersDriver, 
 func TestAWorkspaceAndADeskLeaseHaveTheFirstRunKeysMadeSureOfBeforeTheyRunInTheProbeImage(t *testing.T) {
 	keys := &firstRun{}
 	fx := newFixture(t, withDeps(func(d *Deps) { d.FirstRun = keys }))
-	fx.node.image(wsImage, deskImage)
+	fx.node.image(wsImage)
 	fx.d.OnAck(t.Context(), protocol.Ack{SlotImages: slotImages, ProbeImage: str(wsImage)})
 	fx.converge(workspace(l1, h1))
-	fx.converge(desk(l2, h1))
+	fx.converge(workspace(l2, h1))
 	eq(t, []string{wsImage, wsImage}, keys.images)
 }
 
@@ -386,8 +386,8 @@ func TestAnImageBuildLeaseOnARunnerWithoutABuildPlaneFails(t *testing.T) {
 	}
 }
 
-func kvmDesk(id, hash string) protocol.LeaseEntry {
-	e := desk(id, hash)
+func kvmWorkspace(id, hash string) protocol.LeaseEntry {
+	e := workspace(id, hash)
 	e.Spec.Requires = []string{protocol.RequiresKVM}
 	return e
 }
@@ -396,8 +396,8 @@ func TestALeaseThatRequiresKvmGetsTheDeviceAndItsGroup(t *testing.T) {
 	fx := newFixture(t, withDeps(func(d *Deps) {
 		d.KVM = func() *slots.KVMDevice { return &slots.KVMDevice{Path: "/dev/kvm", GID: 994} }
 	}))
-	fx.node.image(deskImage, wsImage)
-	fx.converge(kvmDesk(l1, h1))
+	fx.node.image(wsImage)
+	fx.converge(kvmWorkspace(l1, h1))
 	fx.converge(workspace(l2, h2))
 	run := fx.runsOf(lease(l1))[0]
 	eq(t, "/dev/kvm", run[indexOfArg(run, "--device")+1])
@@ -410,8 +410,8 @@ func TestALeaseThatRequiresKvmGetsTheDeviceAndItsGroup(t *testing.T) {
 
 func TestALeaseThatRequiresKvmOnANodeWithoutItFailsAndNoContainerIsMade(t *testing.T) {
 	fx := newFixture(t)
-	fx.node.image(deskImage)
-	o := fx.converge(kvmDesk(l1, h1))
+	fx.node.image(wsImage)
+	o := fx.converge(kvmWorkspace(l1, h1))
 	if !o.Failed || !strings.Contains(detail(o), "kvm") || len(fx.runsOf(lease(l1))) > 0 {
 		t.Fatalf("%+v %s", o, detail(o))
 	}

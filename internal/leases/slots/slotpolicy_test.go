@@ -19,8 +19,8 @@ import (
 
 // Java: SlotPolicyTest. Every cell of the table, and the refusals.
 
-var agentTypes = []protocol.SlotType{protocol.SlotWorkspace, protocol.SlotDesk}
-var allTypes = protocol.SlotTypes()
+var agentTypes = []protocol.SlotType{protocol.SlotWorkspace}
+var allTypes = []protocol.SlotType{protocol.SlotWorkspace, protocol.SlotRelease, protocol.SlotImageBuild}
 
 func o(s protocol.LeaseSpec, m Mounts, b *Build, values map[string]string) Options {
 	return Options{Name: leaseName, Spec: s, Mounts: m, Build: b, LeaseNetwork: leases, NodeArtifacts: values}
@@ -84,7 +84,7 @@ func TestNoLeaseMountsARemovedCiCacheOrAGoCache(t *testing.T) {
 	}
 }
 
-func TestAWorkspaceOrDeskLeaseNeverGetsBuildkitHostAndRunsOnTheLeaseNetwork(t *testing.T) {
+func TestAWorkspaceLeaseNeverGetsBuildkitHostAndRunsOnTheLeaseNetwork(t *testing.T) {
 	for _, typ := range agentTypes {
 		p := Of(typ)
 		c := cs(t, p, o(specU(imageOf(typ), env(), "1000"), allMounts, build, nil))
@@ -99,7 +99,7 @@ func TestAWorkspaceOrDeskLeaseNeverGetsBuildkitHostAndRunsOnTheLeaseNetwork(t *t
 	}
 }
 
-func TestAWorkspaceOrDeskLeaseWithoutItsLeaseNetworkIsNeverSpecified(t *testing.T) {
+func TestAWorkspaceLeaseWithoutItsLeaseNetworkIsNeverSpecified(t *testing.T) {
 	for _, typ := range agentTypes {
 		p := Of(typ)
 		for _, none := range []string{"", " "} {
@@ -156,17 +156,15 @@ func TestWorkspaceIsTheDossiersColumn(t *testing.T) {
 	assertContainer(t, cs(t, ws, o(specU(wsImage, env(), "1000"), mounts, nil, nil)), wsImage, "1000")
 }
 
-func TestDeskIsTheDossiersColumn(t *testing.T) {
-	d := Of(protocol.SlotDesk)
-	if !d.CredentialHome || !d.WorkVolume || d.BuildNetwork || d.InjectsBuildkitHost || d.CapDropAll || d.NoNewPrivileges ||
-		!d.Init || !d.RestartUnlessStopped || !d.Lifecycle().RestartsUnlessStopped() || d.WorkKeyPrefix != "desk-" {
-		t.Fatalf("%+v", d)
+// qits-4856: the DESK type is retired; For and Of know no policy for it, so its lease fails.
+func TestTheRetiredDeskTypeHasNoPolicy(t *testing.T) {
+	e := entry("DESK", specU(wsImage, env(), "1000"), ptr("desk-1"))
+	if Of("DESK") != nil || For(e) != nil {
+		t.Fatal("a DESK lease has a policy")
 	}
-	eq(t, []Cache{M2, PNPM}, d.Caches)
-	assertContainer(t, cs(t, d, o(specU(deskImage, env(), "1234"), mounts, nil, nil)), deskImage, "1234")
 }
 
-func TestAWorkspaceOrDeskLeaseAlwaysMountsTheCredentialVolumeAtClaudeHome(t *testing.T) {
+func TestAWorkspaceLeaseAlwaysMountsTheCredentialVolumeAtClaudeHome(t *testing.T) {
 	for _, typ := range agentTypes {
 		for _, cred := range []string{"qits-system-runner-dot-claude-1a2b3c4d", "qits_shared_dot_claude"} {
 			c := cs(t, Of(typ), o(specU(imageOf(typ), map[string]string{}, "1000"), Mounts{WorkVolume: "w", Credential: cred, M2: "m", PNPM: "p"}, nil, nil))
@@ -199,11 +197,11 @@ func TestASpecEnvKeyThePolicyOwnsIsRefusedNamingIt(t *testing.T) {
 }
 
 func TestTheImageMustStartWithItsTypesPinnedPrefix(t *testing.T) {
-	if !strings.Contains(refusal(Workspace, entry(protocol.SlotWorkspace, specU(deskImage, nil, "1000"), ptr("ws-1")), images), "is not a WORKSPACE image") {
+	if !strings.Contains(refusal(Workspace, entry(protocol.SlotWorkspace, specU(otherImage, nil, "1000"), ptr("ws-1")), images), "is not a WORKSPACE image") {
 		t.Fatal("ws")
 	}
-	if !strings.Contains(refusal(Desk, entry(protocol.SlotDesk, specU("docker.io/library/alpine:3", nil, "1000"), ptr("desk-1")), images), "is not a DESK image") {
-		t.Fatal("desk")
+	if !strings.Contains(refusal(Workspace, entry(protocol.SlotWorkspace, specU("docker.io/library/alpine:3", nil, "1000"), ptr("ws-1")), images), "is not a WORKSPACE image") {
+		t.Fatal("elsewhere")
 	}
 	if !strings.Contains(refusal(Workspace, entry(protocol.SlotWorkspace, specU(wsImage, nil, "1000"), ptr("ws-1")), protocol.SlotImages{}), "no WORKSPACE image is pinned") {
 		t.Fatal("none")
@@ -217,22 +215,22 @@ func TestTheUserComesFromTheSpecAndIsNeverRoot(t *testing.T) {
 		}
 	}
 	for _, none := range []*string{nil, ptr(""), ptr("  ")} {
-		if !strings.Contains(refusal(Desk, entry(protocol.SlotDesk, spec(deskImage, nil, none), ptr("desk-1")), images), "must name its user") {
+		if !strings.Contains(refusal(Workspace, entry(protocol.SlotWorkspace, spec(wsImage, nil, none), ptr("ws-1")), images), "must name its user") {
 			t.Fatal(none)
 		}
 	}
 	for _, user := range []string{"1000", "1001", "1000:1000", "10"} {
-		if refused(Desk, entry(protocol.SlotDesk, specU(deskImage, nil, user), ptr("desk-1"))) {
+		if refused(Workspace, entry(protocol.SlotWorkspace, specU(wsImage, nil, user), ptr("ws-1"))) {
 			t.Fatal(user)
 		}
 	}
 }
 
-func TestAWorkspaceOrDeskLeaseNeedsAWorkKeyOfItsOwnKind(t *testing.T) {
+func TestAWorkspaceLeaseNeedsAWorkKeyOfItsOwnKind(t *testing.T) {
 	if !refused(Workspace, entry(protocol.SlotWorkspace, specU(wsImage, nil, "1000"), nil)) ||
 		!refused(Workspace, entry(protocol.SlotWorkspace, specU(wsImage, nil, "1000"), ptr("desk-1"))) ||
-		!refused(Desk, entry(protocol.SlotDesk, specU(deskImage, nil, "1000"), ptr("desk-../x"))) ||
-		refused(Desk, entry(protocol.SlotDesk, specU(deskImage, nil, "1000"), ptr("desk-5ca0e7e9-7dd8-4128-bbdd-58aa40d9b397"))) {
+		!refused(Workspace, entry(protocol.SlotWorkspace, specU(wsImage, nil, "1000"), ptr("ws-../x"))) ||
+		refused(Workspace, entry(protocol.SlotWorkspace, specU(wsImage, nil, "1000"), ptr("ws-1000178"))) {
 		t.Fatal("work keys")
 	}
 	eq(t, "a WORKSPACE lease needs a work key ws-<id>, not null", refusal(Workspace, entry(protocol.SlotWorkspace, specU(wsImage, nil, "1000"), nil), images))
@@ -278,7 +276,7 @@ func TestAReleaseLeaseSeesItsWorkVolumeAtWorkKeyTooWhereThePreparerSeesIt(t *tes
 
 func TestReleaseGetsTheNodesArtifactsInTheEnvironmentTheAgentTypesReadTheFile(t *testing.T) {
 	eq(t, names.ArtifactsLeaseNetwork, Release.NodeArtifacts)
-	for _, a := range []*Policy{Workspace, Desk} {
+	for _, a := range []*Policy{Workspace} {
 		eq(t, names.ArtifactsSpec, a.NodeArtifacts)
 		if !a.NodeGit {
 			t.Fatal(a)
@@ -352,7 +350,7 @@ func TestAReleaseLeaseGetsTheNodesGitBaseOnlyWhileTheGitRoutingIsWritten(t *test
 }
 
 func TestTheAgentTypesNeverGetTheGitBaseInTheirEnvironment(t *testing.T) {
-	for _, a := range []*Policy{Workspace, Desk} {
+	for _, a := range []*Policy{Workspace} {
 		c := cs(t, a, o(specU(registry+strings.ToLower(string(a.Type))+":1", stepEnv(), "1001"), releaseMounts(), nil,
 			map[string]string{"QITS_NODE_GIT_URL": "http://172.30.0.1:47380/git/"}))
 		if _, ok := c.Env["QITS_NODE_GIT_URL"]; ok {
@@ -493,7 +491,7 @@ func TestAReleaseImageMustBeInTheBuildImagesDirectory(t *testing.T) {
 			t.Fatal(image)
 		}
 	}
-	old := protocol.SlotImages{Workspace: ptr(registry + "workspace"), Desk: ptr(registry + "project-agent")}
+	old := protocol.SlotImages{Workspace: ptr(registry + "workspace")}
 	if !strings.Contains(refusal(Release, entry(protocol.SlotRelease, specU(relImage, stepEnv(), "1001"), ptr(releaseKey)), old), "no RELEASE image is pinned") {
 		t.Fatal("old host")
 	}
@@ -666,7 +664,7 @@ func withKVM(t *testing.T, p *Policy, s protocol.LeaseSpec, k *KVMDevice) (docke
 }
 
 func TestALeaseThatRequiresKVMGetsTheDeviceAndItsHostGroupAndNothingElse(t *testing.T) {
-	for _, p := range []*Policy{Workspace, Desk, Release} {
+	for _, p := range []*Policy{Workspace, Release} {
 		image := wsImage
 		if p == Release {
 			image = relImage
