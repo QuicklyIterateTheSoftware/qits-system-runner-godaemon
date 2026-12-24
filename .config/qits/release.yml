@@ -27,6 +27,7 @@ contracts:
   # No former-providers: no pact names the Java runner (qits-system-runner-daemon) as its provider,
   # so there is nothing this repository would serve on its behalf.
   pacts:
+    nodes-control-goservice: { packages: [maven] }
     qits-egress-service: { packages: [maven] }
     qits-idp-service: { packages: [maven] }
     qits-network-access-service: { packages: [maven] }

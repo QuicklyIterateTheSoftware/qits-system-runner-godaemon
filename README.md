@@ -99,11 +99,31 @@ without a project sees the shared files, as before.
 - A short helper container makes the paths before the first lease of a project.
 - The volume outlives its leases and every purge. The decommission removes it.
 
+## The update of nodes-agent
+
+The runner keeps the agent of the network `nodes` current on its node (qits-5018, `internal/edge/nodesagent*.go`), beside
+its older duty, qits-node-tunnel. Every 5 minutes it asks the nodes' control service, at `https://nodes.<domain>`.
+
+- **When:** only when the agent's *build* changes. A release that does not change the agent has the same build and
+  restarts nothing. The control service lets one node after the other, the platform host last, and stops at the first
+  failure (`docs/contract.md`, section 12, of nodes-control-goservice).
+- **How:** a privileged helper of the runner's own image checks the program against its SHA-256, swaps it with its systemd
+  unit and restarts it. When it does not stay up for 10 seconds, the old ones are put back. When that is not possible,
+  the reason that the control service shows says so.
+- **Not reported:** when the new agent stays up but does not reach the control service, the old one is put back after 2
+  minutes, but only if the one before did reach it, and only if this runner reached it all that time. An outage of the
+  service puts nothing back.
+- **A failed update** is not tried again until an admin says so (`POST /nodes/api/agent-rollout/retry`) or another build
+  is released. One that the admin skipped (`{ "skip": true }`) gets it again by itself, after all other nodes. It is kept in `nodes-agent/state.json` of the state volume, so a new runner knows of it.
+- **Left alone:** a machine without the agent, which the runner never joins, and an agent that somebody stopped. The
+  agent's keys and state are neither read nor written. The decommission leaves the agent on the machine.
+- **The tunnel first:** nothing of the agent changes while qits-node-tunnel changes, nor for 5 minutes after.
+
 ## Contracts
 
 `pacts/` holds one consumer pact per qits service the runner calls over HTTP: qits-system
 (registration), qits-idp (its token), qits-observability (the log export), qits-egress (the claude
-login) and qits-network-access (the node's tunnel). `internal/contracts` writes them through the
+login), qits-network-access (the node's tunnel) and nodes-control (the update of nodes-agent). `internal/contracts` writes them through the
 runner's real clients from the providers' golden masters:
 
     QITS_GOLDEN_UPDATE=true CGO_ENABLED=1 go test ./internal/contracts -run TestOwnPacts

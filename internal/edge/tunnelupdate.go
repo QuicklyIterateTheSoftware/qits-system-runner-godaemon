@@ -449,33 +449,45 @@ func ApplicationURL(hostURL, application string) string {
 
 // --- the helper ---------------------------------------------------------------------------------
 
-// readModes are the modes that change nothing on the host.
-var readModes = []string{"digest", "tunnel-read"}
+// hostHelper is a kind of helper on the host: one name, one script.
+type hostHelper struct {
+	purpose string
+	script  string
+	reads   []string // the modes that change nothing on the host
+}
+
+var tunnelHelper = hostHelper{purpose: TunnelPurpose, script: TunnelScript, reads: []string{"digest", "tunnel-read"}}
 
 // TunnelHelperArgv is docker run --rm --name <helper> --label <owner> --privileged
 // --pid=host --network none -v <state volume>:/state:ro --entrypoint /bin/sh
 // <image> -c <TunnelScript> sh <mode> [<digest>].
 func TunnelHelperArgv(a docker.Argv, runnerID, image, mode, digest string) ([]string, error) {
-	args := []string{"-c", TunnelScript, "sh", mode}
+	modes := []string{mode}
 	if digest != "" {
-		args = append(args, digest)
+		modes = append(modes, digest)
 	}
+	return tunnelHelper.argv(a, runnerID, image, modes...)
+}
+
+func (h hostHelper) argv(a docker.Argv, runnerID, image string, args ...string) ([]string, error) {
 	return a.HostRun(docker.HostRunRemovedSpec(image).
-		Name(identity.MustNodeName(runnerID, TunnelPurpose)).
+		Name(identity.MustNodeName(runnerID, h.purpose)).
 		Label(identity.OwnerLabel(), runnerID).
 		Privileged().
 		PidHost().
 		Network("none").
 		Volume(identity.StateVolume(runnerID) + ":/state:ro").
 		Entrypoint("/bin/sh").
-		Args(args...).
+		Args(append([]string{"-c", h.script, "sh"}, args...)...).
 		Build())
 }
 
 // Leftover reports whether a helper, by docker's "<state>|<args as JSON>",
 // may be removed: one that runs and changes the host never, as it may be
 // between the swap and the check of what it swapped in.
-func Leftover(stateAndArgs string) bool {
+func Leftover(stateAndArgs string) bool { return tunnelHelper.leftover(stateAndArgs) }
+
+func (h hostHelper) leftover(stateAndArgs string) bool {
 	state, args, ok := strings.Cut(strings.TrimSpace(stateAndArgs), "|")
 	if !ok {
 		return false
@@ -484,43 +496,52 @@ func Leftover(stateAndArgs string) bool {
 	case "created", "exited", "dead":
 		return true
 	case "running":
-		return slices.ContainsFunc(readModes, func(read string) bool { return strings.HasSuffix(args, `"`+read+`"]`) })
+		return slices.ContainsFunc(h.reads, func(read string) bool { return strings.HasSuffix(args, `"`+read+`"]`) })
 	}
 	return false
 }
 
-// tunnelHelp is one helper's run; when a Leftover holds its name, that is
+// tunnelHelp is one run of the tunnel's helper.
+func tunnelHelp(ctx context.Context, d *runner.Docker, runnerID, image, mode, digest string, log *slog.Logger) runner.DockerResult {
+	modes := []string{mode}
+	if digest != "" {
+		modes = append(modes, digest)
+	}
+	return tunnelHelper.run(ctx, d, runnerID, image, log, modes...)
+}
+
+// run is one helper's run; when a leftover holds its name, that is
 // removed and it runs again. Removed by its id, and by force only when it is
 // a read. A read that docker did not answer in time has its leftover removed
 // in the background, the same way (qits-4386); a run that changes the host is
 // never cut off.
-func tunnelHelp(ctx context.Context, d *runner.Docker, runnerID, image, mode, digest string, log *slog.Logger) runner.DockerResult {
-	argv, err := TunnelHelperArgv(d.Argv, runnerID, image, mode, digest)
+func (h hostHelper) run(ctx context.Context, d *runner.Docker, runnerID, image string, log *slog.Logger, args ...string) runner.DockerResult {
+	argv, err := h.argv(d.Argv, runnerID, image, args...)
 	if err != nil {
 		return runner.DockerResult{ExitCode: 1, Stderr: err.Error()}
 	}
 	ran := d.Run(ctx, argv)
-	if ran.TimedOut && slices.Contains(readModes, mode) {
-		go removeTunnelLeftover(context.WithoutCancel(ctx), d, runnerID, log)
+	if ran.TimedOut && slices.Contains(h.reads, args[0]) {
+		go h.removeLeftover(context.WithoutCancel(ctx), d, runnerID, log)
 	}
 	if ran.OK() || ran.TimedOut || !strings.Contains(ran.Detail(), "is already in use") {
 		return ran
 	}
-	if !removeTunnelLeftover(ctx, d, runnerID, log) {
+	if !h.removeLeftover(ctx, d, runnerID, log) {
 		return ran
 	}
 	return d.Run(ctx, argv)
 }
 
-func removeTunnelLeftover(ctx context.Context, d *runner.Docker, runnerID string, log *slog.Logger) bool {
-	name := identity.MustNodeName(runnerID, TunnelPurpose)
+func (h hostHelper) removeLeftover(ctx context.Context, d *runner.Docker, runnerID string, log *slog.Logger) bool {
+	name := identity.MustNodeName(runnerID, h.purpose)
 	inspect, err := d.Argv.InspectTypeContainerFormat(name, "{{.Id}}|{{.State.Status}}|{{json .Args}}")
 	if err != nil {
 		return false
 	}
 	holds := d.Run(ctx, inspect)
 	id, rest, cut := strings.Cut(strings.TrimSpace(holds.Stdout), "|")
-	if !holds.OK() || !cut || !Leftover(rest) {
+	if !holds.OK() || !cut || !h.leftover(rest) {
 		return false
 	}
 	if _, err := docker.RequireReference(id); err != nil {

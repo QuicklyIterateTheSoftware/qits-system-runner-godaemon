@@ -31,6 +31,16 @@ type scriptRun struct {
 // runScript runs TunnelScript in mode under dir, with systemctl's stub given.
 func runScript(t *testing.T, dir, systemctl, mode, digest string) scriptRun {
 	t.Helper()
+	args := []string{mode}
+	if digest != "" {
+		args = append(args, digest)
+	}
+	return runHostScript(t, dir, systemctl, TunnelScript, args...)
+}
+
+// runHostScript runs a helper's script; a program of the host, given by its path, is taken from the stand-in.
+func runHostScript(t *testing.T, dir, systemctl, script string, args ...string) scriptRun {
+	t.Helper()
 	if runtime.GOOS != "linux" {
 		t.Skip("the helper's script runs on linux")
 	}
@@ -39,15 +49,11 @@ func runScript(t *testing.T, dir, systemctl, mode, digest string) scriptRun {
 		t.Fatal(err)
 	}
 	stub(t, filepath.Join(bin, "sleep"), "#!/bin/sh\nexit 0\n")
-	stub(t, filepath.Join(bin, "nsenter"), "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n")
+	stub(t, filepath.Join(bin, "nsenter"), "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nshift\ncase \"$1\" in /*) p=\"$QITS_HOST_ROOT$1\"; shift; exec \"$p\" \"$@\";; esac\nexec \"$@\"\n")
 	stub(t, filepath.Join(bin, "systemctl"), systemctl)
-	args := []string{"-c", TunnelScript, "sh", mode}
-	if digest != "" {
-		args = append(args, digest)
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "/bin/sh", args...)
+	cmd := exec.CommandContext(ctx, "/bin/sh", append([]string{"-c", script, "sh"}, args...)...)
 	cmd.Env = append(os.Environ(),
 		"QITS_HOST_ROOT="+filepath.Join(dir, "host"),
 		"QITS_STAGE="+filepath.Join(dir, "state"),
