@@ -183,6 +183,33 @@ func TestAnAgentThatDoesNotReachTheServiceIsPutBack(t *testing.T) {
 	eq(t, []string{"install", "restore"}, n.did)
 }
 
+func TestAnOldAgentThatIsNotBackIsReportedAsSuch(t *testing.T) {
+	const said = "the new agent did not stay up, and the old program could not be put back: the new one is still installed"
+	last := func(n *agentNode) string {
+		f := n.asked[len(n.asked)-1].Failed
+		if f == nil {
+			t.Fatal("the control service was not told")
+		}
+		return f.Reason
+	}
+	n := newAgentNode(t)
+	n.result = runner.DockerResult{ExitCode: agentNotBack, Stdout: "a word before\n" + said + "\n", Stderr: "mv: no\n"}
+	n.round()
+	eq(t, said, last(n))
+
+	n = newAgentNode(t)
+	n.answer = offers(false)
+	n.restored = runner.DockerResult{ExitCode: agentNotBack, Stdout: said, Stderr: "mv: no\n"}
+	n.round()
+	eq(t, "it did not reach the control service: "+said, last(n))
+	check(t, !strings.Contains(last(n), "was put back"))
+
+	n = newAgentNode(t)
+	n.result = failed(agentNotBack, "")
+	n.round()
+	eq(t, "the old program could not be put back", last(n))
+}
+
 func TestAnOutagePutsNothingBack(t *testing.T) {
 	n := newAgentNode(t)
 	down := false

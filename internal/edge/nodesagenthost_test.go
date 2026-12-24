@@ -181,3 +181,69 @@ func TestTheAgentsHelper(t *testing.T) {
 	h.image = func(context.Context) string { return "" }
 	check(t, !h.InstallAgent(bg, sha, sha).OK())
 }
+
+// fails makes a tool of the helper fail when its arguments match a pattern of the shell. A copy that fails leaves a part, as
+// on a full disk.
+func (m agentMachine) fails(t *testing.T, tool, pattern string) {
+	t.Helper()
+	bin := filepath.Join(m.dir, "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	part := ""
+	if tool == "cp" {
+		part = "for to; do :; done; echo part > \"$to\"; "
+	}
+	stub(t, filepath.Join(bin, tool), "#!/bin/sh\ncase \"$*\" in "+pattern+") "+part+"echo no space left >&2; exit 1;; esac\nexec /bin/"+tool+" \"$@\"\n")
+}
+
+// An answer says that the old agent is back only when its program and its unit are.
+func TestTheAgentScriptSaysWhenTheOldOneIsNotBack(t *testing.T) {
+	old, next, crash := anAgent(buildA, "old"), anAgent(buildB, "new"), anAgent(buildB, "crash")
+	const oldUnit = "[Service]\n# the old unit\n"
+	for name, c := range map[string]struct {
+		tool, pattern string
+		restore       bool
+		program       string // that is installed
+		exit          int
+		says          string
+		left, unit    string // what is in place afterwards
+		restarts      int
+	}{
+		"install, no space to stage":                {"cp", "*/state/*", false, next, 11, "could not stage", old, oldUnit, 0},
+		"install, no space to keep the old program": {"cp", "*nodes-agent.old", false, next, 11, "could not keep the old program", old, oldUnit, 0},
+		"install, no space to keep the old unit":    {"cp", "*service.old", false, next, 11, "could not keep the old program", old, oldUnit, 0},
+		"install, the program is not swapped":       {"mv", "*nodes-agent.new*", false, next, 11, "could not swap", old, oldUnit, 0},
+		"install, the unit is not swapped":          {"mv", "*service.new*", false, next, 11, "could not swap", old, oldUnit, 0},
+		"install, the program does not come back":   {"mv", "*nodes-agent.old*", false, crash, 22, "the old program could not be put back", crash, "# of crash", 1},
+		"install, the unit does not come back":      {"mv", "*service.old*", false, crash, 22, "the old program could not be put back", old, "# of crash", 2},
+		"install, neither swapped nor back":         {"mv", "*service.new*|*nodes-agent.old*", false, next, 22, "the old program could not be put back", next, oldUnit, 0},
+		"install, coming back needs no space":       {"cp", "*.old*.new", false, crash, 20, "rolled back", old, oldUnit, 2},
+		"restore, it needs no space":                {"cp", "*", true, next, 0, "restored", old, oldUnit, 2},
+		"restore, the program does not come back":   {"mv", "*", true, next, 22, "the old program could not be put back", next, "# of new", 1},
+		"restore, the unit does not come back":      {"mv", "*service*", true, next, 22, "the old program could not be put back", old, "# of new", 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := joinedAgent(t, old)
+			var r scriptRun
+			if c.restore {
+				eq(t, scriptRun{0, "updated"}, m.install(t, c.program))
+				m.fails(t, c.tool, c.pattern)
+				r = m.run(t, "restore", Sha256([]byte(c.program)))
+			} else {
+				m.fails(t, c.tool, c.pattern)
+				r = m.install(t, c.program)
+			}
+			eq(t, c.exit, r.exit, r.out)
+			check(t, strings.Contains(r.out, c.says), r.out)
+			check(t, c.left == readFile(t, m.program), "the program in place is another one")
+			check(t, strings.Contains(readFile(t, m.unit), c.unit), readFile(t, m.unit))
+			eq(t, c.restarts, strings.Count(m.log(t), "restart nodes-agent\n"))
+			eq(t, 0, len(m.leftovers(t)))
+			if c.exit == agentNotStaged {
+				kept, _ := filepath.Glob(filepath.Join(m.dir, "host/*/*/*/*.old"))
+				eq(t, 0, len(kept), "a part of a copy is no old program")
+			}
+		})
+	}
+}

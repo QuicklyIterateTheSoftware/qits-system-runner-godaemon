@@ -108,7 +108,8 @@ its older duty, qits-node-tunnel. Every 5 minutes it asks the nodes' control ser
   restarts nothing. The control service lets one node after the other, the platform host last, and stops at the first
   failure (`docs/contract.md`, section 12, of nodes-control-goservice).
 - **How:** a privileged helper of the runner's own image checks the program against its SHA-256, swaps it with its systemd
-  unit and restarts it. When it does not stay up for 10 seconds, the old ones are put back.
+  unit and restarts it. When it does not stay up for 10 seconds, the old ones are put back. When that is not possible,
+  the reason that the control service shows says so.
 - **Not reported:** when the new agent stays up but does not reach the control service, the old one is put back after 2
   minutes, but only if the one before did reach it, and only if this runner reached it all that time. An outage of the
   service puts nothing back.

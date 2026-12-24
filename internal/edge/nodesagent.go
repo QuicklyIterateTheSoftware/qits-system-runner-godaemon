@@ -239,8 +239,10 @@ func (a *NodesAgent) install(ctx context.Context, state agentState, answer Agent
 		a.failed(ctx, offer, "the new agent did not stay up; the old one was put back")
 	case result.ExitCode == agentBothFailed:
 		a.failed(ctx, offer, "the new agent did not stay up; the old one was put back and does not stay up either")
+	case result.ExitCode == agentNotBack:
+		a.failed(ctx, offer, notBack(result))
 	case result.ExitCode == agentNoProgram:
-		a.failed(ctx, offer, "the new program does not start on this machine; nothing was changed")
+		a.failed(ctx, offer, "the new program does not start on this machine, or its unit could not be written; nothing was changed")
 	case result.ExitCode == agentMoved:
 		a.say(slog.LevelInfo, "system-runner did not update nodes-agent: "+clip(result.Detail()))
 		a.save(agentState{})
@@ -286,12 +288,15 @@ func (a *NodesAgent) watch(ctx context.Context, state agentState) {
 func (a *NodesAgent) restore(ctx context.Context, offer agentOffer) {
 	result := a.host.RestoreAgent(context.WithoutCancel(ctx), offer.SHA256)
 	a.readAt = time.Time{}
-	const why = "the new agent ran, but did not reach the control service, which this machine's runner did; the old one was put back"
+	const ran = "the new agent ran, but did not reach the control service, which this machine's runner did"
+	const why = ran + "; the old one was put back"
 	switch {
 	case result.OK():
 		a.failed(ctx, offer, why)
 	case result.ExitCode == agentBothFailed:
 		a.failed(ctx, offer, why+" and does not stay up either")
+	case result.ExitCode == agentNotBack:
+		a.failed(ctx, offer, "it did not reach the control service: "+notBack(result))
 	case result.ExitCode == agentMoved:
 		a.save(agentState{})
 	case result.ExitCode == agentNotStaged:
@@ -299,6 +304,16 @@ func (a *NodesAgent) restore(ctx context.Context, offer agentOffer) {
 	default:
 		a.say(slog.LevelWarn, fmt.Sprintf("system-runner could not put nodes-agent back: exit %d, %s", result.ExitCode, clip(result.Detail())))
 	}
+}
+
+// notBack is the helper's own sentence about an old agent that is not back: the last line that it said. What a tool said
+// on the way is on stderr.
+func notBack(result runner.DockerResult) string {
+	said := strings.TrimSpace(result.Stdout)
+	if said = strings.TrimSpace(said[strings.LastIndex(said, "\n")+1:]); said == "" {
+		return "the old program could not be put back"
+	}
+	return said
 }
 
 // failed gives an offer up, and tells the control service at once.

@@ -19,8 +19,9 @@ const StagedAgent = "nodes-agent/nodes-agent"
 const (
 	agentMoved      = 10 // absent, stopped or replaced meanwhile: nothing was done
 	agentNotStaged  = 11 // could not prepare: nothing was changed
-	agentNoProgram  = 12 // the new program does not even start: nothing was changed
+	agentNoProgram  = 12 // the new program prints no unit: nothing was changed
 	agentBothFailed = 21 // the old one is back and does not stay up either
+	agentNotBack    = 22 // the old program, or its unit, could not be put back
 )
 
 // AgentScript is the helper's script; $1 is the mode.
@@ -29,6 +30,8 @@ const (
 //   - install <sha256 of the staged one> <sha256 of the installed one>: swaps the program and its systemd unit, which
 //     the new program prints, and puts both back when the new one does not stay up. The old ones stay as .old;
 //   - restore <sha256 of the installed one>: puts the .old ones back.
+//
+// The old ones come back by renaming, which needs no space, and an answer says that they are back only when both are.
 //
 // An agent that a person stopped stays as it is: it is never started here. The state with the agent's keys is neither read
 // nor written. QITS_HOST_ROOT and QITS_STAGE are for tests.
@@ -59,15 +62,22 @@ up() {
   [ "$(host systemctl is-active "$U")" = active ] && [ -n "$a" ] && [ "$a" != 0 ] && [ "$a" = "$b" ]
 }
 clean() { rm -f "$B.new" "$F.new"; }
+# back ends the helper: $1 is what went wrong, $2 the exit when the old one is back and up, $3 what it says then.
 back() {
-  cp -p "$B.old" "$B.new" && cp -p "$F.old" "$F.new" && mv -f "$B.new" "$B" && mv -f "$F.new" "$F" || clean
-  up
+  if ! mv -f "$B.old" "$B"; then
+    echo "$1, and the old program could not be put back: the new one is still installed"; exit 22
+  fi
+  if ! mv -f "$F.old" "$F"; then
+    up # the old program with the new unit, better than none
+    echo "$1, and the old program could not be put back whole: its unit is still the new one"; exit 22
+  fi
+  if up; then echo "$3"; exit "$2"; fi
+  echo "$1; the old program was put back and does not stay up either"; exit 21
 }
 if [ "$1" = restore ]; then
   [ "$(sum "$B")" = "$2" ] || { echo "the installed program is not $2 any more"; exit 10; }
   [ -f "$B.old" ] && [ -f "$F.old" ] || { echo "the old program is not kept"; exit 11; }
-  if back; then echo restored; exit 0; fi
-  echo "put back, and the old program does not stay up either"; exit 21
+  back "the new agent did not work" 0 restored
 fi
 [ "$1" = install ] || { echo "unknown mode $1"; exit 2; }
 [ "$(sum "$B")" = "$3" ] || { echo "the installed program is not $3 any more"; exit 10; }
@@ -75,13 +85,17 @@ cp "$S/nodes-agent/nodes-agent" "$B.new" && chmod 0755 "$B.new" || { clean; echo
 [ "$(sum "$B.new")" = "$2" ] || { clean; echo "the staged program is not $2"; exit 11; }
 if ! host /usr/local/bin/nodes-agent.new unit > "$F.new" 2>/dev/null \
   || ! grep -qx 'ExecStart=/usr/local/bin/nodes-agent run' "$F.new"; then
-  clean; echo "the new program does not start on this machine"; exit 12
+  clean; echo "the new program does not start on this machine, or its unit could not be written"; exit 12
 fi
-chmod 0644 "$F.new"
-cp -p "$B" "$B.old" && cp -p "$F" "$F.old" || { clean; echo "could not keep the old program"; exit 11; }
-if mv -f "$B.new" "$B" && mv -f "$F.new" "$F" && up; then echo updated; exit 0; fi
-if back; then echo "rolled back"; exit 20; fi
-echo "rolled back, and the old program does not stay up either"; exit 21
+chmod 0644 "$F.new" && cp -p "$B" "$B.old" && cp -p "$F" "$F.old" || { clean; rm -f "$B.old" "$F.old"; echo "could not keep the old program"; exit 11; }
+mv -f "$B.new" "$B" || { clean; rm -f "$B.old" "$F.old"; echo "could not swap the program"; exit 11; }
+if ! mv -f "$F.new" "$F"; then # nothing was restarted yet
+  clean
+  if mv -f "$B.old" "$B"; then rm -f "$F.old"; echo "could not swap the unit"; exit 11; fi
+  echo "could not swap the unit, and the old program could not be put back: the new one is still installed"; exit 22
+fi
+if up; then echo updated; exit 0; fi
+back "the new agent did not stay up" 20 "rolled back"
 `
 
 var agentHelper = hostHelper{purpose: AgentPurpose, script: AgentScript, reads: []string{"read"}}
