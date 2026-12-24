@@ -113,6 +113,19 @@ func TestTheLastLineIsTheLastNonBlankOneCutAtThreeHundredCharacters(t *testing.T
 	}
 }
 
+func TestDockerHelpFooterIsSkippedForTheRealErrorLine(t *testing.T) {
+	var tr Transcript
+	tr.Append("docker: Error response from daemon: failed to create task for container: exec: \"agy\": executable file not found in $PATH: unknown.\n" +
+		"Run 'docker run --help' for more information.\n")
+	want := `docker: Error response from daemon: failed to create task for container: exec: "agy": executable file not found in $PATH: unknown.`
+	if got := tr.LastLine(); got != want {
+		t.Fatalf("want %q, got %q", want, got)
+	}
+	if got := tr.LastCompleteLine(); got != want {
+		t.Fatalf("LastCompleteLine: want %q, got %q", want, got)
+	}
+}
+
 func TestOnlyTheTailIsKept(t *testing.T) {
 	var tr Transcript
 	tr.Append("visit: " + transcriptClaudeURL + "\n")

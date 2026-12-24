@@ -127,10 +127,18 @@ func (p *Probe) Probe(ctx context.Context, image string, pull Pull) protocol.Log
 // image named, a pull that failed, a missing external volume, an own volume
 // docker would not make. "" when the image is here and the volume is there.
 func (p *Probe) Prepare(ctx context.Context, image string, pull Pull) string {
+	return p.PrepareProgress(ctx, image, pull, nil)
+}
+
+// PrepareProgress is Prepare, calling onProgress (when non-nil) before slow steps such as pulling an image.
+func (p *Probe) PrepareProgress(ctx context.Context, image string, pull Pull, onProgress func(string)) string {
 	if strings.TrimSpace(image) == "" {
 		return NoImage
 	}
 	if !p.imagePresent(ctx, image) {
+		if onProgress != nil {
+			onProgress("Pulling image " + image + "...")
+		}
 		why := "no registry login to pull with"
 		if pull != nil {
 			why = pull(ctx, image)

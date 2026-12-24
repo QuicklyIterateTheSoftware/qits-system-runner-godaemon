@@ -591,6 +591,7 @@ type attempt struct {
 
 	mu         sync.Mutex
 	state      protocol.SignInState
+	lastDetail string
 	url        *string
 	userCode   *string
 	transcript Transcript
@@ -602,7 +603,9 @@ type attempt struct {
 func (at *attempt) run() {
 	a := at.a
 	ctx := a.ctx
-	if cannot := a.probe.Prepare(ctx, at.image, a.pull); cannot != "" {
+	if cannot := a.probe.PrepareProgress(ctx, at.image, a.pull, func(msg string) {
+		at.announceDetail(protocol.SignInStarting, msg)
+	}); cannot != "" {
 		at.finish(protocol.SignInFailed, cannot)
 		return
 	}
@@ -614,7 +617,7 @@ func (at *attempt) run() {
 		at.succeed("already signed in")
 		return
 	}
-	if !at.announce(protocol.SignInStarting) {
+	if !at.announceDetail(protocol.SignInStarting, "Starting "+at.harness+" login in "+at.image+"...") {
 		return
 	}
 	at.removeContainer(ctx)
@@ -695,6 +698,7 @@ func (at *attempt) output(chunk string) {
 			if url, ok := at.transcript.ClaudeURL(); ok {
 				at.url = &url
 				at.state = protocol.SignInAwaitingCode
+				at.lastDetail = ""
 				p := at.progress("")
 				awaiting = &p
 			}
@@ -702,6 +706,7 @@ func (at *attempt) output(chunk string) {
 			if url, ok := at.transcript.AgyURL(); ok {
 				at.url = &url
 				at.state = protocol.SignInAwaitingCode
+				at.lastDetail = ""
 				p := at.progress("")
 				awaiting = &p
 			}
@@ -711,14 +716,24 @@ func (at *attempt) output(chunk string) {
 			if okURL && okCode {
 				at.url, at.userCode = &url, &code
 				at.state = protocol.SignInAwaitingBrowser
+				at.lastDetail = ""
 				p := at.progress("")
+				awaiting = &p
+			}
+		}
+		if awaiting == nil {
+			if line := at.transcript.LastCompleteLine(); line != "" && line != at.lastDetail {
+				at.lastDetail = line
+				p := at.progress(line)
 				awaiting = &p
 			}
 		}
 	}
 	at.mu.Unlock()
 	if awaiting != nil {
-		at.a.log.Info(fmt.Sprintf("system-runner's sign-in %s for %s is %s", at.id, at.harness, awaiting.State))
+		if awaiting.State != protocol.SignInStarting {
+			at.a.log.Info(fmt.Sprintf("system-runner's sign-in %s for %s is %s", at.id, at.harness, awaiting.State))
+		}
 		at.a.send(*awaiting)
 	}
 }
@@ -836,15 +851,17 @@ func (at *attempt) stop(terminal protocol.SignInState, detail string) {
 	}
 }
 
-// announce sends a non-terminal state change; false when the sign-in already ended.
-func (at *attempt) announce(next protocol.SignInState) bool {
+// announceDetail sends a non-terminal state update with an optional progress detail;
+// false when the sign-in already ended.
+func (at *attempt) announceDetail(next protocol.SignInState, detail string) bool {
 	at.mu.Lock()
 	if at.state.Terminal() {
 		at.mu.Unlock()
 		return false
 	}
 	at.state = next
-	p := at.progress("")
+	at.lastDetail = detail
+	p := at.progress(detail)
 	at.mu.Unlock()
 	at.a.send(p)
 	return true
