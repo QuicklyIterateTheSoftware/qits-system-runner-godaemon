@@ -91,7 +91,7 @@ func TestTheProbesRunTheProbeImageAgainstTheCredentialVolumeExactly(t *testing.T
 		testImage, "-c", `test -f "$KIMI_CODE_HOME/credentials" || test -f "$KIMI_CODE_HOME/credentials/kimi-code.json"`}, runs[2])
 	eqStrings(t, "agy", []string{"run", "--rm", "--name", probeBox, "--label", owner, "--user", "1000",
 		"--entrypoint", "bash", "-v", dotClaude + ":/claude-home", "-e", "HOME=/claude-home",
-		testImage, "-c", `test -f "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"`}, runs[3])
+		testImage, "-c", AgyCheck}, runs[3])
 	if got := f.fake.Volumes()[dotClaude]; !reflect.DeepEqual(got, map[string]string{"qits.system.runner": "r1"}) {
 		t.Fatalf("the credential volume is made labelled before a probe mounts it: %v", got)
 	}

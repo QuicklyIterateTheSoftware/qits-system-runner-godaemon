@@ -32,8 +32,9 @@ const (
 	KimiHome = ClaudeHome + "/.kimi-code"
 	// KimiCheck is AgentAuthStatus's Kimi check, word for word: either credential layout.
 	KimiCheck = `test -f "$KIMI_CODE_HOME/credentials" || test -f "$KIMI_CODE_HOME/credentials/kimi-code.json"`
-	// AgyCheck is Antigravity CLI's login check: signed in iff the OAuth token file exists.
-	AgyCheck = `test -f "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"`
+	// AgyCheck is Antigravity CLI's login check: signed in iff either the
+	// unified (agy 1.6+) or legacy OAuth token file exists.
+	AgyCheck = `test -f "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified" || test -f "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"`
 )
 
 // Pull is the runner's pull of an image under its registry login: "" on success, else docker's words.
