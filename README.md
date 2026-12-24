@@ -113,7 +113,7 @@ its older duty, qits-node-tunnel. Every 5 minutes it asks the nodes' control ser
   minutes, but only if the one before did reach it, and only if this runner reached it all that time. An outage of the
   service puts nothing back.
 - **A failed update** is not tried again until an admin says so (`POST /nodes/api/agent-rollout/retry`) or another build
-  is released. It is kept in `nodes-agent/state.json` of the state volume, so a new runner knows of it.
+  is released. One that the admin skipped (`{ "skip": true }`) gets it again by itself, after all other nodes. It is kept in `nodes-agent/state.json` of the state volume, so a new runner knows of it.
 - **Left alone:** a machine without the agent, which the runner never joins, and an agent that somebody stopped. The
   agent's keys and state are neither read nor written. The decommission leaves the agent on the machine.
 - **The tunnel first:** nothing of the agent changes while qits-node-tunnel changes, nor for 5 minutes after.

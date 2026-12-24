@@ -1,7 +1,7 @@
 # nodes-control golden masters (copy)
 
 - Committed copy of nodes-control-goservice's golden masters, project `nodes`, at commit
-  `33e5615` of its branch `epic/qits-4986-runner`: the call this runner makes was not
+  `07d1149` of its branch `epic/qits-4986-runner`: the call this runner makes was not
   released when it was written (qits-5018).
 - A copy because no repository of the project qits may name a module of another
   project in go.mod (qits-5163).
