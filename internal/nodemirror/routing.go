@@ -98,6 +98,9 @@ func (a *Area) route(ctx context.Context, cfg protocol.NodeMirror) {
 	if cfg.Any() && Refusal(cfg) == "" && now != nil {
 		s := a.Mirror(ctx)
 		seen = &s
+		a.mu.Lock()
+		now = a.ofLocked(s.Stamp)
+		a.mu.Unlock()
 	}
 	if seen != nil && seen.Presence == "UNKNOWN" {
 		// qits-4386: docker did not answer, which says nothing about the mirror: the routing stays
@@ -152,9 +155,20 @@ func (a *Area) desiredRouting(ctx context.Context, cfg protocol.NodeMirror, now 
 		path = ReadyGit
 	}
 	if a.reachable(ctx, &a.gitReach, path, now) {
-		return Routing(now.Gateway, str(cfg.GithostURL))
+		return Routing(now.Gateway, now.githost(cfg))
 	}
 	return ""
+}
+
+// githost is the git base the mirror was made with: a kept one may have
+// another than cfg, whose own is taken when the mirror's is not known.
+func (d *Desired) githost(cfg protocol.NodeMirror) string {
+	for _, kv := range d.Env {
+		if kv.Key == EnvGithostURL {
+			return kv.Value
+		}
+	}
+	return str(cfg.GithostURL)
 }
 
 func (a *Area) desiredArtifacts(ctx context.Context, cfg protocol.NodeMirror, now *Desired, serving bool) string {

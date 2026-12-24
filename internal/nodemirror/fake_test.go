@@ -230,7 +230,9 @@ type fixture struct {
 	clock    time.Time
 	kicked   []runner.LeaseID
 	askAgain time.Duration
-	a        *nodemirror.Area
+	// dockerPulls has the area pull with docker itself, so a pull is among the fake's calls.
+	dockerPulls bool
+	a           *nodemirror.Area
 }
 
 const deadline = 10 * time.Second
@@ -263,7 +265,11 @@ func (f *fixture) area() *nodemirror.Area {
 		f.seq++
 		return fmt.Sprintf("s%03d", f.seq)
 	}
-	a, err := nodemirror.New(env, nodemirror.Options{Plane: f.plane, Registry: f.registry,
+	var registry nodemirror.Registry = f.registry
+	if f.dockerPulls {
+		registry = nil
+	}
+	a, err := nodemirror.New(env, nodemirror.Options{Plane: f.plane, Registry: registry,
 		HelperImage: func(context.Context) string { return f.helper }, Probe: f.probe.probe, Helpers: helpers,
 		LookEvery: -1, AskAgain: f.askAgain})
 	if err != nil {

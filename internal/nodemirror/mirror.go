@@ -45,6 +45,9 @@ import (
 //     unique per-call name <base>-<6 hex> under the owner label, and one that
 //     timed out is removed in the background (volumes.Helpers); its file is
 //     written again at the next look.
+//   - A replacement's image is on the node before the old mirror is touched
+//     (qits-5049): it is pulled beside the passes, which go on looking at and
+//     routing the old mirror, and one that cannot be had leaves it as it is.
 //
 // Converge runs on the node/mirror lane and on the area's own look ticker,
 // one at a time (its own lock, which no lease lane takes). What leases read
@@ -258,6 +261,7 @@ type Area struct {
 	resets         *protocol.NodeMirrorResets
 	acked          bool
 	built          *Desired
+	kept           *Desired // still runs while built is another one (qits-5049); after a restart known by its stamp alone
 	gitReach       reach
 	artifactsReach reach
 	written        *string
@@ -279,6 +283,7 @@ type Area struct {
 	refused       *protocol.NodeMirror
 	foreignWarned bool
 	resetWarned   int64
+	pulling       *pulling
 
 	stop     chan struct{}
 	stopOnce sync.Once
@@ -731,6 +736,7 @@ func (a *Area) reconcile(ctx context.Context, cfg protocol.NodeMirror) {
 	}
 	seen := a.Mirror(ctx)
 	if !cfg.Any() || why != "" {
+		a.settle()
 		a.setBuilt(nil)
 		if seen.Presence == buildplane.Present {
 			a.log.Info(fmt.Sprintf("system-runner removes its node mirror %s: the option is off", a.container))
@@ -771,6 +777,7 @@ func (a *Area) reconcile(ctx context.Context, cfg protocol.NodeMirror) {
 		a.log.Warn(fmt.Sprintf("system-runner could not inspect its node mirror %s: %s", a.container, seen.Detail))
 		return
 	case buildplane.Foreign:
+		a.settle()
 		if !a.foreignWarned {
 			a.foreignWarned = true
 			a.log.Warn(fmt.Sprintf("a container named %s exists and is not this runner's node mirror; it was left alone", a.container))
@@ -779,14 +786,16 @@ func (a *Area) reconcile(ctx context.Context, cfg protocol.NodeMirror) {
 	case buildplane.Present:
 		a.foreignWarned = false
 		if built.Stamp == seen.Stamp {
-			if seen.Status != "running" && seen.Status != "restarting" {
-				argv, err := a.docker.Argv.StartByReference(a.container)
-				if started := a.run(ctx, argv, err); !started.OK() {
-					a.log.Warn("system-runner could not start its node mirror: " + started.Detail())
-				}
-			}
+			a.settle()
+			a.startStopped(ctx, seen)
 			return
 		}
+		a.keep(seen.Stamp, gateway, buildGateway)
+		if !a.replacementHere(ctx, cfg) {
+			a.startStopped(ctx, seen)
+			return
+		}
+		a.settle()
 		a.log.Info(fmt.Sprintf("system-runner replaces its node mirror: stamp %s, configured %s", seen.Stamp, built.Stamp))
 		if routed := a.unroute(ctx); routed != "" && !a.stopped(seen, routed) {
 			a.log.Warn("system-runner keeps its node mirror until its routing is gone: " + routed)
@@ -797,14 +806,58 @@ func (a *Area) reconcile(ctx context.Context, cfg protocol.NodeMirror) {
 		}
 	case buildplane.Absent:
 		a.foreignWarned = false
+		a.settle()
 	}
 	a.create(ctx, cfg, built)
 }
 
+func (a *Area) startStopped(ctx context.Context, seen Seen) {
+	if seen.Status == "running" || seen.Status == "restarting" {
+		return
+	}
+	argv, err := a.docker.Argv.StartByReference(a.container)
+	if started := a.run(ctx, argv, err); !started.OK() {
+		a.log.Warn("system-runner could not start its node mirror: " + started.Detail())
+	}
+}
+
+// setBuilt is the wanted mirror; the one wanted before is kept until settle,
+// for a pass that cannot inspect which of the two runs.
 func (a *Area) setBuilt(d *Desired) {
 	a.mu.Lock()
+	if d != nil && a.kept == nil && a.built != nil && a.built.Stamp != d.Stamp {
+		a.kept = a.built
+	}
 	a.built = d
 	a.mu.Unlock()
+}
+
+// keep names the running mirror of stamp as the kept one.
+func (a *Area) keep(stamp, gateway, buildGateway string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.kept == nil || a.kept.Stamp != stamp {
+		a.kept = &Desired{Stamp: stamp, Gateway: gateway, BuildGateway: buildGateway}
+	}
+}
+
+// ofLocked is the mirror a container of stamp was made as: the kept one, else the wanted one.
+func (a *Area) ofLocked(stamp string) *Desired {
+	if a.kept != nil && a.built != nil && a.kept.Stamp == stamp {
+		return a.kept
+	}
+	return a.built
+}
+
+// settle ends the wait for a replacement's image: no mirror is kept and no pull runs.
+func (a *Area) settle() {
+	a.mu.Lock()
+	a.kept = nil
+	a.mu.Unlock()
+	if a.pulling != nil {
+		a.pulling.cancel()
+		a.pulling = nil
+	}
 }
 
 // Refusal is why cfg cannot run; "" for one that can, and for off.

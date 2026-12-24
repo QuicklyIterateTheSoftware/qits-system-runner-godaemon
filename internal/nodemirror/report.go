@@ -2,6 +2,7 @@ package nodemirror
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"regexp"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"qits.wohlben.eu/qits-system-golib/protocol"
 
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/identity"
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/names"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/runner"
 )
 
@@ -93,10 +95,11 @@ func (a *Area) Report(ctx context.Context, cfg *protocol.NodeMirror) map[string]
 		data["routing"] = "githost"
 	}
 	key := ""
-	if last != nil {
-		key = last.Stamp + "@" + last.Gateway
+	runs := a.ofLocked(seen.Stamp) // the kept mirror while the wanted one's image is not here (qits-5049)
+	if runs != nil {
+		key = runs.Stamp + "@" + runs.Gateway
 	}
-	current := last != nil && last.Stamp == seen.Stamp && seen.Healthy()
+	current := runs != nil && runs.Stamp == seen.Stamp && seen.Healthy()
 	data["artifacts"] = map[string]any{
 		"on":     wanted.Artifacts,
 		"ready":  wanted.Artifacts && current && key == a.artifactsReach.reachedFor,
@@ -108,7 +111,7 @@ func (a *Area) Report(ctx context.Context, cfg *protocol.NodeMirror) map[string]
 	}
 	data["images"] = map[string]any{
 		"on":           wanted.Images,
-		"ready":        wanted.Images && current && last.BuildGateway != "",
+		"ready":        wanted.Images && current && runs.BuildGateway != "",
 		"buildGateway": buildGateway,
 		"volume":       a.imagesVolume,
 		"builder":      gateway != "" && wanted.Images,
@@ -133,6 +136,89 @@ func (a *Area) ensureImage(ctx context.Context, image string) string {
 	if a.Present(ctx, image) {
 		return ""
 	}
+	return a.pullImage(ctx, image)
+}
+
+// pulling is the pull of a replacement's image, on a goroutine of its own.
+type pulling struct {
+	image  string
+	cancel context.CancelFunc
+	// done is closed when the pull ended; why, read after it, is "" for one that worked.
+	done chan struct{}
+	why  string
+	// said is the causes logged for this image.
+	said map[string]bool
+}
+
+// clientPort is the runner's own port in a network error, another one at every attempt.
+var clientPort = regexp.MustCompile(`:[0-9]+->`)
+
+// replacementHere is whether cfg's image is on the node, asked before the old
+// mirror is touched (qits-5049). While it is not, one pull of it runs beside
+// the passes, started again by the first pass after it failed; a pull of an
+// image no longer wanted ends. Never waits for a pull.
+func (a *Area) replacementHere(ctx context.Context, cfg protocol.NodeMirror) bool {
+	image, last := str(cfg.Image), a.pulling
+	if last != nil && last.image != image {
+		last.cancel()
+		a.pulling, last = nil, nil
+	}
+	if a.Present(ctx, image) {
+		if last != nil && len(last.said) > 0 {
+			a.log.Info(fmt.Sprintf("system-runner has its node mirror's image %s now", image))
+		}
+		return true
+	}
+	said := map[string]bool{}
+	if last == nil {
+		a.log.Info(fmt.Sprintf("system-runner pulls its node mirror's image %s; the old mirror stays until it is here", image))
+	} else {
+		select {
+		case <-last.done:
+		default:
+			return false
+		}
+		said = last.said
+		why := last.why
+		if why == "" {
+			why = "docker does not have it after its pull"
+		}
+		why = names.Brief(redact(why, cfg))
+		if cause := clientPort.ReplaceAllString(why, "->"); !said[cause] {
+			said[cause] = true
+			a.log.Warn(fmt.Sprintf("system-runner could not pull its node mirror's image %s, so the old mirror stays"+
+				" and it tries again at every look: %s", image, why))
+		}
+	}
+	a.pulling = a.startPull(image, said)
+	return false
+}
+
+func (a *Area) startPull(image string, said map[string]bool) *pulling {
+	ctx, cancel := context.WithCancel(context.Background())
+	p := &pulling{image: image, cancel: cancel, done: make(chan struct{}), said: said}
+	go func() {
+		select {
+		case <-a.stop:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	go func() {
+		defer cancel()
+		defer close(p.done)
+		defer func() {
+			if r := recover(); r != nil {
+				p.why = fmt.Sprintf("the pull failed: %v", r)
+			}
+		}()
+		p.why = a.pullImage(ctx, image)
+	}()
+	return p
+}
+
+// pullImage pulls image under the pull deadline: "" when it did, else why not.
+func (a *Area) pullImage(ctx context.Context, image string) string {
 	if a.registry != nil {
 		return a.registry.PullImage(ctx, image)
 	}
