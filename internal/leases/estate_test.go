@@ -96,6 +96,7 @@ func TestAReleaseLeaseRunsItsStepOnTheRequestsVolumeAloneAndMakesNoCiCache(t *te
 	eq(t, leaseNet, run[indexOfArg(run, "--network")+1])
 	eq(t, "1001", run[indexOfArg(run, "--user")+1])
 	eq(t, "4000m", run[indexOfArg(run, "--memory")+1])
+	eq(t, "1g", run[indexOfArg(run, "--shm-size")+1])
 	joined := strings.Join(run, " ")
 	for _, want := range []string{"--cap-drop=ALL", "--security-opt=no-new-privileges", "qits.system.runner.slot-type=RELEASE",
 		"qits.system.runner.mounts=" + releaseMounts(work(rr)), "QITS_RELEASE_STEP=./mvnw -B verify"} {
@@ -181,6 +182,9 @@ func TestAPreparerRunsWithTheWholeReleaseWorkVolumeAndComesBackWhenItDies(t *tes
 	}
 	eq(t, "unless-stopped", run[indexOfArg(run, "--restart")+1])
 	eq(t, "1024m", run[indexOfArg(run, "--memory")+1])
+	if indexOfArg(run, "--shm-size") >= 0 {
+		t.Fatal("a preparer runs no browser", run)
+	}
 	eq(t, []string{"--entrypoint", "/bin/sh", releaseImage, "-c", slots.PreparerWrapper}, run[len(run)-5:])
 	want := fx.d.volumes.MountsHash(volumesShape(slots.Preparer), releaseWork, nil)
 	if !strings.Contains(strings.Join(run, " "), "qits.system.runner.mounts="+want) {

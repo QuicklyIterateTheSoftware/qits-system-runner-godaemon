@@ -26,7 +26,7 @@ func TestAnEstateStartsAnAbsentWorkspaceLeaseUnderItsPolicyWithItsVolumesMadeLab
 		t.Fatalf("%+v %s\n%s", o, detail(o), fx.logs)
 	}
 	runs := fx.runsOf(lease(l1))
-	eq(t, [][]string{{"create", "--init", "--name", lease(l1), "--network", leaseNet, "--user", "1000",
+	eq(t, [][]string{{"create", "--init", "--name", lease(l1), "--network", leaseNet, "--user", "1000", "--shm-size", "1g",
 		"--label", "qits.system.runner=r1", "--label", "qits.system.runner.lease=" + l1,
 		"--label", "qits.system.runner.mounts=" + mounts(work("ws-42")),
 		"--label", "qits.system.runner.slot-type=WORKSPACE", "--label", "qits.system.runner.spec-hash=" + h1,

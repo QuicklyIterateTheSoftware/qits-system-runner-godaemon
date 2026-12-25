@@ -160,16 +160,26 @@ type Policy struct {
 	WorkKeyPrefix string
 	Step          bool
 	NodeArtifacts names.NodeArtifacts
+	// ShmSize is how much /dev/shm may hold; "" is docker's 64 MB.
+	ShmSize string
 }
+
+// browserShm is the shared memory of the containers that browser tests run in
+// (qits-5317). In docker's 64 MB a browser with several pages does not fit, so
+// it kept its pages' tiles and pictures in files, and stood still for seconds
+// while other builds filled the node's disk. It is a bound, not a share: only
+// what is used counts, towards the container's memory limit.
+const browserShm = "1g"
 
 func (p *Policy) String() string { return p.Name }
 
 var (
 	Workspace = &Policy{Name: "WORKSPACE", Type: protocol.SlotWorkspace, CredentialHome: true, WorkVolume: true,
-		Caches: []Cache{M2, PNPM}, Init: true, NodeGit: true, WorkKeyPrefix: "ws-", NodeArtifacts: names.ArtifactsSpec}
+		Caches: []Cache{M2, PNPM}, Init: true, NodeGit: true, WorkKeyPrefix: "ws-", NodeArtifacts: names.ArtifactsSpec,
+		ShmSize: browserShm}
 	Release = &Policy{Name: "RELEASE", Type: protocol.SlotRelease, WorkVolume: true, CapDropAll: true,
 		NoNewPrivileges: true, Init: true, WorkKeyPrefix: protocol.ReleaseWorkKeyPrefix, Step: true,
-		NodeArtifacts: names.ArtifactsLeaseNetwork}
+		NodeArtifacts: names.ArtifactsLeaseNetwork, ShmSize: browserShm}
 	Preparer = &Policy{Name: "PREPARER", Type: protocol.SlotRelease, CapDropAll: true, NoNewPrivileges: true,
 		Init: true, RestartUnlessStopped: true, NodeArtifacts: names.ArtifactsLeaseNetwork}
 	ImageBuild = &Policy{Name: "IMAGE_BUILD", Type: protocol.SlotImageBuild, WorkVolume: true, BuildNetwork: true,
@@ -423,6 +433,7 @@ func (p *Policy) ContainerSpec(o Options) (docker.ContainerSpec, error) {
 		User:         deref(spec.User),
 		Init:         p.Init,
 		PullPolicy:   docker.PullMissing,
+		ShmSize:      p.ShmSize,
 		Security: docker.SecurityPosture{
 			CapDropAll:      p.CapDropAll,
 			NoNewPrivileges: p.NoNewPrivileges && !ownBuilder,

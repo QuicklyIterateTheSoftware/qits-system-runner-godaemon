@@ -8,6 +8,8 @@ qits-system-runner-lease-l1-1a2b3c4d
 qits-system-runner-leases-1a2b3c4d
 --user
 1001
+--shm-size
+1g
 --label
 qits.system.runner.spec-hash=h1
 --security-opt=no-new-privileges
@@ -51,6 +53,8 @@ qits-system-runner-lease-l1-1a2b3c4d
 qits-system-runner-leases-1a2b3c4d
 --user
 1001
+--shm-size
+1g
 --label
 qits.system.runner.spec-hash=h1
 --security-opt=no-new-privileges
@@ -94,6 +98,8 @@ qits-system-runner-lease-l1-1a2b3c4d
 qits-system-runner-leases-1a2b3c4d
 --user
 1001
+--shm-size
+1g
 --label
 qits.system.runner.spec-hash=h1
 --security-opt=no-new-privileges
@@ -139,6 +145,8 @@ qits-system-runner-lease-l1-1a2b3c4d
 qits-system-runner-leases-1a2b3c4d
 --user
 1001
+--shm-size
+1g
 --label
 qits.system.runner.spec-hash=h1
 --security-opt=no-new-privileges
@@ -184,6 +192,8 @@ qits-system-runner-lease-l1-1a2b3c4d
 qits-system-runner-leases-1a2b3c4d
 --user
 1001
+--shm-size
+1g
 --label
 qits.system.runner.spec-hash=h1
 --security-opt=no-new-privileges
@@ -239,6 +249,8 @@ qits-system-runner-lease-l1-1a2b3c4d
 qits-system-runner-leases-1a2b3c4d
 --user
 1001
+--shm-size
+1g
 --label
 qits.system.runner.spec-hash=h1
 --security-opt=no-new-privileges
@@ -296,6 +308,8 @@ qits-system-runner-lease-l1-1a2b3c4d
 qits-system-runner-leases-1a2b3c4d
 --user
 1001
+--shm-size
+1g
 --label
 qits.system.runner.spec-hash=h1
 --security-opt=no-new-privileges
@@ -353,6 +367,8 @@ qits-system-runner-lease-l1-1a2b3c4d
 qits-system-runner-leases-1a2b3c4d
 --user
 1001
+--shm-size
+1g
 --label
 qits.system.runner.spec-hash=h1
 --security-opt=no-new-privileges
@@ -412,6 +428,8 @@ qits-system-runner-lease-l1-1a2b3c4d
 qits-system-runner-leases-1a2b3c4d
 --user
 1001
+--shm-size
+1g
 --label
 qits.system.runner.spec-hash=h1
 --security-opt=no-new-privileges
@@ -467,6 +485,8 @@ qits-system-runner-lease-l1-1a2b3c4d
 qits-system-runner-leases-1a2b3c4d
 --user
 1001
+--shm-size
+1g
 --label
 qits.system.runner.spec-hash=h1
 --security-opt=no-new-privileges
@@ -524,6 +544,8 @@ qits-system-runner-lease-l1-1a2b3c4d
 qits-system-runner-leases-1a2b3c4d
 --user
 1001
+--shm-size
+1g
 --label
 qits.system.runner.spec-hash=h1
 --security-opt=no-new-privileges
@@ -581,6 +603,8 @@ qits-system-runner-lease-l1-1a2b3c4d
 qits-system-runner-leases-1a2b3c4d
 --user
 1001
+--shm-size
+1g
 --label
 qits.system.runner.spec-hash=h1
 --security-opt=no-new-privileges
