@@ -51,18 +51,16 @@ var AgyCredentialScript = strings.Join([]string{
 	`dir="${HOME:?HOME is not set}/.gemini/antigravity-cli"`,
 	`case "${1:-}" in`,
 	`  ` + ModeRead + `)`,
-	`    name=""`,
-	`    if [ -f "$dir/` + AgyTokenUnified + `" ]; then name="` + AgyTokenUnified + `"`,
-	`    elif [ -f "$dir/` + AgyTokenLegacy + `" ]; then name="` + AgyTokenLegacy + `"`,
-	`    else exit ` + strconv.Itoa(MissingExit) + `; fi`,
+	`    name="` + AgyTokenLegacy + `"`,
 	`    f="$dir/$name"`,
+	`    [ -f "$f" ] || exit ` + strconv.Itoa(MissingExit),
 	`    h=$(sha256sum < "$f") || exit 1`,
 	`    printf '%s\n%s\n' "$name" "${h%% *}"`,
 	`    exec cat -- "$f"`,
 	`    ;;`,
 	`  ` + ModeWrite + `)`,
 	`    mkdir -p "$dir" || exit 1`,
-	`    name="${` + AgyFileEnv + `:-` + AgyTokenUnified + `}"`,
+	`    name="` + AgyTokenLegacy + `"`,
 	`    f="$dir/$name"`,
 	`    t="$f.qits-egress.$$"`,
 	`    umask 077`,
@@ -75,7 +73,7 @@ var AgyCredentialScript = strings.Join([]string{
 	`      fi`,
 	`    fi`,
 	`    if mv -f "$t" "$f"; then`,
-	`      if [ "$name" = "` + AgyTokenUnified + `" ]; then rm -f "$dir/` + AgyTokenLegacy + `" 2>/dev/null || true; fi`,
+	`      rm -f "$dir/` + AgyTokenUnified + `" 2>/dev/null || true`,
 	`      exit 0`,
 	`    fi`,
 	`    rm -f "$t"`,
@@ -213,10 +211,7 @@ func (h *AgyHandOver) Replace(ctx context.Context, image, home string, ended fun
 		return fmt.Sprintf("qits-egress refused the new agy login: it answered %d", answer.Status)
 	}
 	volume := h.volumes.Credential()
-	fileName := login.fileName
-	if fileName == "" {
-		fileName = AgyTokenUnified
-	}
+	fileName := AgyTokenLegacy
 	written := h.write(ctx, image, volume, fileName, agyPlaceholderFor(login), "")
 	if !written.OK() {
 		return fmt.Sprintf("qits-egress holds the new agy login, but the placeholder could not be written to %s (exit %d): %s",

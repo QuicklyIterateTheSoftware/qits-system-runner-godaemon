@@ -570,7 +570,12 @@ func (a *Area) SignInArgv(harness, image string) ([]string, error) {
 	case HarnessClaude:
 		run.Env("HOME", ClaudeHome).Env("CLAUDE_CONFIG_DIR", ClaudeConfigDir).Args("auth", "login")
 	case HarnessAgy:
-		run.Env("HOME", ClaudeHome).Args("login", "--no-browser")
+		// agy --no-server prints the Google OAuth URL for the Code Assist / Antigravity
+		// CLI client (1071006060591-...) and writes ~/.gemini/antigravity-cli/antigravity-oauth-token;
+		// `agy login --no-browser` uses the unified client (884354919052-...) whose token
+		// `agy --no-server` ignores and daily-cloudcode-pa rejects (qits-5265).
+		run.Env("HOME", ClaudeHome).Env("AGY_CLI_DISABLE_AUTO_UPDATE", "true").
+			Args("--no-server", "--output-format", "text", "-p", "Reply with OK")
 	default:
 		run.Env("KIMI_CODE_HOME", KimiHome).Args("login")
 	}

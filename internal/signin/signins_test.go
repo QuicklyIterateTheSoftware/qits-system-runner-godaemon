@@ -1085,7 +1085,8 @@ func TestAgyRelaysItsURLTakesTheCodeOnStdinAndSucceedsThenTheProbe(t *testing.T)
 	eqStrings(t, "sent", []string{progress(s1, "agy", protocol.SignInStarting, "", "", agyStarting)}, f.sent())
 	eqStrings(t, "argv", []string{"docker", "run", "--rm", "--name", agyBox, "-i", "--user", "1000",
 		"--entrypoint", "agy", "-v", dotClaude + ":/claude-home", "-e", "HOME=/claude-home",
-		testImage, "login", "--no-browser"}, f.processes.last().argv)
+		"-e", "AGY_CLI_DISABLE_AUTO_UPDATE=true",
+		testImage, "--no-server", "--output-format", "text", "-p", "Reply with OK"}, f.processes.last().argv)
 	if f.removalsOf(agyBox) == 0 {
 		t.Fatal("a leftover under the harness's name is removed first")
 	}
