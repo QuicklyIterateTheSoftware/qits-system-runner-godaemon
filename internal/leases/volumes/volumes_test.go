@@ -750,6 +750,62 @@ func TestTheDirectoryHelperMakesTheGitDirectoryOnlyWhenAskedAndNeverThroughASyml
 	eq(t, 1, sh(t, script, other, "git"))
 }
 
+func TestTheDirectoryHelperMakesADirectoryOpenToAllFromTheStart(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	chmod, err := exec.LookPath("chmod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A chmod that first logs the mode its target has.
+	bin := t.TempDir()
+	log := filepath.Join(bin, "log")
+	if err := os.WriteFile(log, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stub := "#!/bin/sh\necho \"$(stat -c %a \"$2\") $2\" >>'" + log + "'\nexec '" + chmod + "' \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(bin, "chmod"), []byte(stub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	root := filepath.Join(t.TempDir(), "release-work")
+	_ = os.MkdirAll(root, 0o755)
+	script := "umask 0222\n" + strings.ReplaceAll(strings.Replace(Mkdir, "chown 0:0 "+Root+"\n", "", 1), Root, root)
+	dir := filepath.Join(root, key)
+	git := filepath.Join(dir, "git")
+	mode := func(path string, want os.FileMode) {
+		t.Helper()
+		fi, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		eq(t, want, fi.Mode().Perm())
+	}
+
+	eq(t, 0, sh(t, script, key, "git"))
+	logged, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(string(logged), "\n")
+	for _, d := range []string{dir, git} {
+		if !slices.Contains(lines, "777 "+d) {
+			t.Fatalf("%s was not 777 before its chmod: %q", d, logged)
+		}
+	}
+	mode(root, 0o755)
+
+	for _, d := range []string{dir, git} {
+		if err := os.Chmod(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	eq(t, 0, sh(t, script, key, "git"))
+	mode(dir, 0o777)
+	mode(git, 0o777)
+}
+
 func TestAPurgeRemovesTheGitVolumeBeforeTheDirectory(t *testing.T) {
 	fx := newFixture(t)
 	ctx := context.Background()

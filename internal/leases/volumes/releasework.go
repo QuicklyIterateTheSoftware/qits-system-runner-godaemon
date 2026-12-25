@@ -24,8 +24,11 @@ const ReleaseWorkPurpose = "release-work"
 const Root = protocol.PreparerWorkDir
 
 // Mkdir is `sh -c Mkdir sh <key> [git]` in the keeper: the request's directory, never
-// through a symlink; with git (qits-3510) its git directory too.
+// through a symlink; with git (qits-3510) its git directory too. Under umask 0 a new
+// directory is 0777 from the start, so another user's git init cannot find it 0755
+// before the chmod (qits-5239).
 const Mkdir = "set -e\n" +
+	"umask 0\n" +
 	"chown 0:0 " + Root +
 	"\nchmod 0755 " + Root +
 	"\nd=" + Root + "/$1\n" +
