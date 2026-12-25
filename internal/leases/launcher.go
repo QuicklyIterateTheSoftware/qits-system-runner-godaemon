@@ -1304,7 +1304,7 @@ func (l *Launcher) create(ctx context.Context, entry protocol.LeaseEntry, policy
 	}
 	container, err := policy.ContainerSpec(slots.Options{Name: name, Spec: spec, Mounts: m, Build: build,
 		LeaseNetwork: l.network.Name(), NodeArtifacts: artifacts, NodeGitEnv: gitEnv, ImageBuild: entry.ImageBuild,
-		BuilderRegistries: registries, KVM: kvm})
+		BuilderRegistries: registries, KVM: kvm, LeaseID: leaseID, TargetID: l.targetID})
 	if err != nil {
 		return l.failed(leaseID, "the lease spec was refused: "+err.Error())
 	}

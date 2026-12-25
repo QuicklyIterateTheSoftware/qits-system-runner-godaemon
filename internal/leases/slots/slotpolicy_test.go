@@ -183,7 +183,7 @@ func TestAWorkspaceLeaseAlwaysMountsTheCredentialVolumeAtClaudeHome(t *testing.T
 
 func TestASpecEnvKeyThePolicyOwnsIsRefusedNamingIt(t *testing.T) {
 	for _, typ := range allTypes {
-		for _, key := range []string{"BUILDKIT_HOST", "HOME", "CLAUDE_CONFIG_DIR"} {
+		for _, key := range []string{"BUILDKIT_HOST", "HOME", "CLAUDE_CONFIG_DIR", "QITS_LEASE_ID", "QITS_TARGET_ID"} {
 			e := entry(typ, specU(imageOf(typ), with(envOf(typ), key, "/somewhere"), "1000"), keyOf(typ))
 			why, r := Of(typ).Refusal(e, images)
 			if !r || !strings.Contains(why, key) {
@@ -803,4 +803,34 @@ func TestRootAndShellQuote(t *testing.T) {
 		t.Fatal("root")
 	}
 	eq(t, `'a'\''b'`, shellQuote("a'b"))
+}
+
+// --- lease and target id (qits-5338) ---
+
+func TestAReleaseLeaseAndThePreparerGetTheirLeaseAndTargetIdOthersNeither(t *testing.T) {
+	rel := o(specU(relImage, stepEnv(), "1001"), releaseMounts().WithWorkKey(releaseKey), nil, nil)
+	rel.LeaseID, rel.TargetID = "l1", "target-7"
+	c := cs(t, Release, rel)
+	eq(t, "l1", c.Env["QITS_LEASE_ID"])
+	eq(t, "target-7", c.Env["QITS_TARGET_ID"])
+
+	prep := o(specU(relImage, env(), "1001"), releaseMounts(), nil, nil)
+	prep.LeaseID, prep.TargetID = "p1", "target-7"
+	c = cs(t, Preparer, prep)
+	eq(t, "p1", c.Env["QITS_LEASE_ID"])
+	eq(t, "target-7", c.Env["QITS_TARGET_ID"])
+
+	ws := o(specU(wsImage, env(), "1000"), allMounts, nil, nil)
+	ws.LeaseID, ws.TargetID = "w1", "target-7"
+	ib := o(specU(relImage, map[string]string{}, "1001"), allMounts, build, nil)
+	ib.ImageBuild = &protocol.ImageBuild{}
+	ib.LeaseID, ib.TargetID = "i1", "target-7"
+	for p, op := range map[*Policy]Options{Workspace: ws, ImageBuild: ib} {
+		c := cs(t, p, op)
+		for _, k := range []string{"QITS_LEASE_ID", "QITS_TARGET_ID"} {
+			if _, ok := c.Env[k]; ok {
+				t.Fatal(p, k)
+			}
+		}
+	}
 }

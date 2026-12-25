@@ -20,6 +20,8 @@
 //	artifacts          artifacts.env there      the node's in the spec env
 //	networks           the lease network        the lease network
 //	BUILDKIT_HOST      never                    never
+//	QITS_LEASE_ID /    never                    always (also PREPARER):
+//	QITS_TARGET_ID                              the lease and its target
 //	command            the image's              StepWrapper, or HoldWrapper
 //	cap-drop / nnp     no / no                  yes / yes
 //	--init             yes                      yes
@@ -68,6 +70,11 @@ const (
 	BuildkitHost    = "BUILDKIT_HOST"
 	Home            = "HOME"
 	ClaudeConfigDir = "CLAUDE_CONFIG_DIR"
+	// LeaseIDEnv and TargetIDEnv name a RELEASE container's own lease and the
+	// target (runner) that made it (qits-5338): the daemon in it reaches
+	// qits-release as that lease.
+	LeaseIDEnv  = "QITS_LEASE_ID"
+	TargetIDEnv = "QITS_TARGET_ID"
 )
 
 // StepWrapper is a RELEASE lease's command, as /bin/sh -c <this> (qits-3372).
@@ -89,7 +96,7 @@ const PreparerWrapper = "cd " + protocol.PreparerWorkDir + " || exit\n" +
 	"exec tail -f /dev/null\n"
 
 // OwnedEnv is the environment keys the policy owns: a spec naming one is refused.
-var OwnedEnv = map[string]bool{BuildkitHost: true, Home: true, ClaudeConfigDir: true}
+var OwnedEnv = map[string]bool{BuildkitHost: true, Home: true, ClaudeConfigDir: true, LeaseIDEnv: true, TargetIDEnv: true}
 
 // Cache is a cache volume a type mounts, and where.
 type Cache struct {
@@ -392,6 +399,11 @@ type Options struct {
 	BuilderRegistries string
 	// KVM is the node's kvm device, nil when it has none (qits-4172).
 	KVM *KVMDevice
+	// LeaseID and TargetID are the lease's own id and the runner's target id
+	// (qits-5338): a RELEASE lease, the preparer included, gets them as
+	// QITS_LEASE_ID and QITS_TARGET_ID; no other type does.
+	LeaseID  string
+	TargetID string
 }
 
 // ErrUnknownCapability is a spec requiring a capability this runner does not know.
@@ -480,6 +492,15 @@ func (p *Policy) ContainerSpec(o Options) (docker.ContainerSpec, error) {
 	}
 	if p.CredentialHome {
 		c.Env[ClaudeConfigDir] = ClaudeConfigDirValue
+	}
+	if p.Type == protocol.SlotRelease {
+		// an id the caller did not name is left out, never set empty
+		if o.LeaseID != "" {
+			c.Env[LeaseIDEnv] = o.LeaseID
+		}
+		if o.TargetID != "" {
+			c.Env[TargetIDEnv] = o.TargetID
+		}
 	}
 	if p.InjectsBuildkitHost {
 		c.Env[BuildkitHost] = o.Build.BuildkitHost
