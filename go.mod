@@ -11,7 +11,7 @@ require (
 	qits.wohlben.eu/qits-network-access-golden-masters v0.20261222.185546
 	qits.wohlben.eu/qits-observability-golden-masters v0.20261224.211047
 	qits.wohlben.eu/qits-system-golden-masters v0.20261224.214802
-	qits.wohlben.eu/qits-system-golib v0.20261224.213648
+	qits.wohlben.eu/qits-system-golib v0.20261225.33604
 )
 
 require (
