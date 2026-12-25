@@ -216,8 +216,9 @@ func TestTheHelloSaysItPullsBeforeItDrainsOnlyWhenItSelfUpdates(t *testing.T) {
 }
 
 func TestTheHostClosingRunnerDeletedDecommissionsAtOnce(t *testing.T) {
-	h := start(t, nil)
-	h.host.rejectWith.Store(DeletedReason)
+	host := newFakeHost(t)
+	host.rejectWith.Store(DeletedReason)
+	h := startOn(t, host, nil)
 	if code := h.exited(t); code != exits.OK {
 		t.Fatalf("exit %d", code)
 	}
@@ -294,12 +295,13 @@ func TestAnyOtherCloseIsRedialledAndACarriedLeaseTheHostDidNotKeepIsDropped(t *t
 }
 
 func TestATokenEndpointThatKeepsRefusingTheClientStopsTheRunnerAndRemovesNothing(t *testing.T) {
-	h := start(t, func(s *settings.Settings) {
+	host := newFakeHost(t)
+	host.tokenCode.Store(401)
+	host.tokenBody.Store(`{"error":"invalid_client"}`)
+	h := startOn(t, host, func(s *settings.Settings) {
 		s.Timing.RefusalAttempts = 3
 		s.Timing.RefusalConfirm = 30 * time.Millisecond
 	})
-	h.host.tokenCode.Store(401)
-	h.host.tokenBody.Store(`{"error":"invalid_client"}`)
 	if code := h.exited(t); code != exits.OK {
 		t.Fatalf("exit %d", code)
 	}
@@ -309,16 +311,20 @@ func TestATokenEndpointThatKeepsRefusingTheClientStopsTheRunnerAndRemovesNothing
 }
 
 func TestATokenEndpointThatIsDownIsRetriedForever(t *testing.T) {
-	h := start(t, nil)
-	h.host.tokenCode.Store(503)
-	h.host.tokenBody.Store(`down`)
+	host := newFakeHost(t)
+	host.tokenCode.Store(503)
+	host.tokenBody.Store(`down`)
+	h := startOn(t, host, nil)
 	select {
 	case <-h.done:
 		t.Fatalf("exited %d", h.code)
 	case <-time.After(300 * time.Millisecond):
 	}
-	h.host.tokenCode.Store(200)
+	if d := h.host.dials.Load(); d != 0 {
+		t.Fatalf("%d dials while the token endpoint was down", d)
+	}
 	h.host.tokenBody.Store(`{"access_token":"bearer-2"}`)
+	h.host.tokenCode.Store(200)
 	c := h.host.accept()
 	next[protocol.Hello](t, c)
 }
