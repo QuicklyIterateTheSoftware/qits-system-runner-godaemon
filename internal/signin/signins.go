@@ -557,14 +557,24 @@ func (a *Area) send(p protocol.SignInProgress) {
 	}
 }
 
+// AgySignIn is the command `script` runs in a terminal of its own: agy -p refuses
+// to sign in when its stdin is a pipe, which is what the runner gives it. Without
+// echo, so the code a person pastes never lands in the transcript.
+const AgySignIn = `stty -echo && exec agy --no-server --output-format text -p "Reply with OK"`
+
 // SignInArgv is docker run --rm --name <sign-in-<harness>> -i --user 1000
-// --entrypoint <harness> -v <home>:/claude-home <env> <image> <args>.
+// --entrypoint <harness> -v <home>:/claude-home <env> <image> <args>; for agy
+// the entrypoint is `script`, which runs AgySignIn.
 func (a *Area) SignInArgv(harness, image string) ([]string, error) {
 	name, err := a.names.SignIn(harness)
 	if err != nil {
 		return nil, err
 	}
-	run := docker.HostRunRemovedSpec(image).Name(name).Interactive().User(ProbeUser).Entrypoint(harness).
+	entrypoint := harness
+	if harness == HarnessAgy {
+		entrypoint = "script"
+	}
+	run := docker.HostRunRemovedSpec(image).Name(name).Interactive().User(ProbeUser).Entrypoint(entrypoint).
 		Volume(a.home(harness) + ":" + ClaudeHome)
 	switch harness {
 	case HarnessClaude:
@@ -575,7 +585,7 @@ func (a *Area) SignInArgv(harness, image string) ([]string, error) {
 		// `agy login --no-browser` uses the unified client (884354919052-...) whose token
 		// `agy --no-server` ignores and daily-cloudcode-pa rejects (qits-5265).
 		run.Env("HOME", ClaudeHome).Env("AGY_CLI_DISABLE_AUTO_UPDATE", "true").
-			Args("--no-server", "--output-format", "text", "-p", "Reply with OK")
+			Args("-qec", AgySignIn, "/dev/null")
 	default:
 		run.Env("KIMI_CODE_HOME", KimiHome).Args("login")
 	}

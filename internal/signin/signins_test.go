@@ -1084,23 +1084,23 @@ func TestAgyRelaysItsURLTakesTheCodeOnStdinAndSucceedsThenTheProbe(t *testing.T)
 	agyStarting := "Starting agy login in " + testImage + "..."
 	eqStrings(t, "sent", []string{progress(s1, "agy", protocol.SignInStarting, "", "", agyStarting)}, f.sent())
 	eqStrings(t, "argv", []string{"docker", "run", "--rm", "--name", agyBox, "-i", "--user", "1000",
-		"--entrypoint", "agy", "-v", dotClaude + ":/claude-home", "-e", "HOME=/claude-home",
+		"--entrypoint", "script", "-v", dotClaude + ":/claude-home", "-e", "HOME=/claude-home",
 		"-e", "AGY_CLI_DISABLE_AUTO_UPDATE=true",
-		testImage, "--no-server", "--output-format", "text", "-p", "Reply with OK"}, f.processes.last().argv)
+		testImage, "-qec", AgySignIn, "/dev/null"}, f.processes.last().argv)
 	if f.removalsOf(agyBox) == 0 {
 		t.Fatal("a leftover under the harness's name is removed first")
 	}
 
 	login := f.processes.last()
-	login.print("Open this URL in a browser to sign in with Google:\n\n  " + agyURL[:40])
+	login.print("Authentication required. Please visit the URL to log in:\r\n  " + agyURL[:40])
 	eqStrings(t, "relayed startup line but not half url", []string{
 		progress(s1, "agy", protocol.SignInStarting, "", "", agyStarting),
-		progress(s1, "agy", protocol.SignInStarting, "", "", "Open this URL in a browser to sign in with Google:"),
+		progress(s1, "agy", protocol.SignInStarting, "", "", "Authentication required. Please visit the URL to log in:"),
 	}, f.sent())
-	login.print(agyURL[40:] + "\n\nPaste the authorization code (or full callback URL) and press Enter:\n")
+	login.print(agyURL[40:] + "\r\n\r\nWaiting for authentication (timeout 60s)...\r\nOr, paste the authorization code here and press Enter:\r\n")
 	eqStrings(t, "awaiting", []string{
 		progress(s1, "agy", protocol.SignInStarting, "", "", agyStarting),
-		progress(s1, "agy", protocol.SignInStarting, "", "", "Open this URL in a browser to sign in with Google:"),
+		progress(s1, "agy", protocol.SignInStarting, "", "", "Authentication required. Please visit the URL to log in:"),
 		progress(s1, "agy", protocol.SignInAwaitingCode, agyURL, "", ""),
 	}, f.sent())
 
