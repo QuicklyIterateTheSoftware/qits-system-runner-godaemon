@@ -74,3 +74,33 @@ func TestAgyHandOverReplace(t *testing.T) {
 		t.Fatalf("expected 1 replace PUT, got %+v", door.puts)
 	}
 }
+
+// One sign-in is for every target: a volume without a login gets the placeholder.
+func TestAgyHandOverOnATargetWithoutALogin(t *testing.T) {
+	const good = `{"held":true,"usable":true,"lastRefreshError":null}`
+	for name, c := range map[string]struct {
+		body   string
+		write  int
+		want   Kind
+		writes bool
+	}{
+		"held":          {good, 0, KindPlaceholder, true},
+		"not written":   {good, 1, KindMissing, true},
+		"not held":      {`{"held":false}`, 0, KindMissing, false},
+		"not refreshed": {`{"held":true,"usable":false,"lastRefreshError":"it answered 401"}`, 0, KindMissing, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			n := newNode(settings.ExternalVolumes{})
+			door := &fakeDoor{getStatus: 200, getBody: c.body}
+			h := NewAgyHandOver(n.docker, n.helpers, n.volumes, n.names, door, nil, nil, n.log)
+			n.answerFor("run", ModeRead, MissingExit, "", "")
+			n.answerFor("run", ModeWrite, c.write, "", "")
+			if got := h.HandOver(context.Background(), testImage); got != c.want {
+				t.Errorf("HandOver = %s, want %s", got, c.want)
+			}
+			if wrote := strings.Contains(strings.Join(n.fake.Joined(), "\n"), Placeholder); wrote != c.writes || len(door.puts) != 0 {
+				t.Errorf("wrote %v, puts %d", wrote, len(door.puts))
+			}
+		})
+	}
+}

@@ -127,6 +127,8 @@ func (h *AgyHandOver) HandOver(ctx context.Context, image string) Kind {
 	switch file.Kind {
 	case KindPlaceholder:
 		return KindPlaceholder
+	case KindMissing:
+		return h.join(ctx, image, volume)
 	case KindReal:
 	default:
 		return file.Kind
@@ -189,6 +191,22 @@ func (h *AgyHandOver) HandOver(ctx context.Context, image string) Kind {
 		return KindReal
 	}
 	return KindReal
+}
+
+// join writes the placeholder on a volume without a login once qits-egress holds
+// one: a sign-in on one target is for all of them.
+func (h *AgyHandOver) join(ctx context.Context, image, volume string) Kind {
+	if h.EgressPresence(ctx) != protocol.LoginPresent {
+		return KindMissing
+	}
+	written := h.write(ctx, image, volume, AgyTokenLegacy, agyPlaceholderFor(AgyCredential{}), "")
+	if !written.OK() {
+		h.log.Warn(fmt.Sprintf("qits-egress holds an agy login, but the placeholder could not be written to %s (exit %d): %s",
+			volume, written.ExitCode, names.Brief(written.Stderr)))
+		return KindMissing
+	}
+	h.log.Info("system-runner wrote the agy placeholder on " + volume + ": qits-egress holds the login")
+	return KindPlaceholder
 }
 
 // Replace reads a fresh sign-in's AGY login off the throwaway volume home, hands it to
