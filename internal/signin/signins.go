@@ -64,6 +64,8 @@ type Options struct {
 	// Door is qits-egress's credential doors. Missing: HTTPDoor at the egress
 	// URL derived from the server's, with the session's bearer.
 	Door Door
+	// AgyDoor is qits-egress's Antigravity credential doors (qits-5265).
+	AgyDoor Door
 	// Processes runs a sign-in's login CLI. Missing: Forked.
 	Processes Processes
 	// Timing is the area's clocks. Zero: DefaultTiming.
@@ -150,7 +152,9 @@ func New(env runner.Env, o Options) *Area {
 		a.work = a.goWork
 	}
 	var handOver *HandOver
+	var agyHandOver *AgyHandOver
 	door := o.Door
+	agyDoor := o.AgyDoor
 	switch {
 	case !env.Runner.ClaudeHandover:
 		log.Info("system-runner keeps the claude login on its credential volume: " +
@@ -163,8 +167,15 @@ func New(env runner.Env, o Options) *Area {
 			door = HTTPDoor(egressBase(env.Settings.URL), a.bearer)
 		}
 		handOver = NewHandOver(&probeDocker, helpers, v, n, door, env.Clock, log)
+		if agyDoor == nil && egressBase(env.Settings.URL) != "" {
+			agyDoor = HTTPAgyDoor(egressBase(env.Settings.URL), a.bearer)
+		}
+		if agyDoor != nil {
+			agyHandOver = NewAgyHandOver(&probeDocker, helpers, v, n, agyDoor, handOver.Guard, env.Clock, log)
+		}
 	}
 	a.probe = NewProbe(&probeDocker, helpers, v, n, handOver, env.Clock, log)
+	a.probe.SetAgyHandOver(agyHandOver)
 	return a
 }
 
@@ -569,15 +580,28 @@ func (a *Area) SignInArgv(harness, image string) ([]string, error) {
 // home is the volume a harness's login writes into: for Claude with the
 // hand-over on, the throwaway sign-in home (never the credential volume,
 // qits-2665), else the credential volume.
+func (a *Area) signInHome(harness string) string {
+	if harness == HarnessAgy {
+		return a.names.AgySignInHome()
+	}
+	return a.names.ClaudeSignInHome()
+}
+
 func (a *Area) home(harness string) string {
 	if a.viaEgress(harness) {
-		return a.names.ClaudeSignInHome()
+		return a.signInHome(harness)
 	}
 	return a.volumes.Credential()
 }
 
 func (a *Area) viaEgress(harness string) bool {
-	return harness == HarnessClaude && a.probe.HandOver() != nil
+	if harness == HarnessClaude {
+		return a.probe.HandOver() != nil
+	}
+	if harness == HarnessAgy {
+		return a.probe.AgyHandOver() != nil
+	}
+	return false
 }
 
 // attempt is one sign-in, from its signIn to its terminal state.
@@ -624,9 +648,9 @@ func (at *attempt) run() {
 	if a.viaEgress(at.harness) {
 		// A leftover of an earlier sign-in may hold its login: gone before this one writes.
 		at.dropHome(ctx)
-		home := a.volumes.EnsureNode(ctx, a.docker.Driver, a.names.ClaudeSignInHome(), a.docker.Deadline)
+		home := a.volumes.EnsureNode(ctx, a.docker.Driver, a.signInHome(at.harness), a.docker.Deadline)
 		if !home.OK {
-			at.finish(protocol.SignInFailed, "no volume for the claude login: "+home.Detail)
+			at.finish(protocol.SignInFailed, "no volume for the "+at.harness+" login: "+home.Detail)
 			return
 		}
 	}
@@ -664,7 +688,7 @@ func (at *attempt) dropHome(ctx context.Context) {
 	if !a.viaEgress(at.harness) {
 		return
 	}
-	home := a.names.ClaudeSignInHome()
+	home := a.signInHome(at.harness)
 	gone, err := a.docker.Driver.RemoveVolume(ctx, home, a.docker.Deadline)
 	if err != nil {
 		gone = docker.OpResult{Detail: err.Error()}
@@ -791,7 +815,12 @@ func (at *attempt) loggedIn() {
 			at.dropHome(a.ctx)
 			return
 		}
-		refused := a.probe.HandOver().Replace(a.ctx, at.image, a.names.ClaudeSignInHome(), at.ended)
+		var refused string
+		if at.harness == HarnessAgy {
+			refused = a.probe.AgyHandOver().Replace(a.ctx, at.image, a.signInHome(at.harness), at.ended)
+		} else {
+			refused = a.probe.HandOver().Replace(a.ctx, at.image, a.signInHome(at.harness), at.ended)
+		}
 		at.dropHome(a.ctx)
 		if refused != "" {
 			at.finish(protocol.SignInFailed, refused)

@@ -62,15 +62,16 @@ type Pull func(ctx context.Context, image string) string
 // Each probe container is <qits-system-runner-login-probe-<id8>>-<6 hex>
 // (qits-4386: a name of its own per call), --rm, owner-labelled, user 1000.
 type Probe struct {
-	docker   *runner.Docker
-	helpers  *volumes.Helpers
-	volumes  *volumes.Volumes
-	names    names.Names
-	firstRun *FirstRun
-	handOver *HandOver
-	now      func() time.Time
-	log      *slog.Logger
-	mu       sync.Mutex
+	docker      *runner.Docker
+	helpers     *volumes.Helpers
+	volumes     *volumes.Volumes
+	names       names.Names
+	firstRun    *FirstRun
+	handOver    *HandOver
+	agyHandOver *AgyHandOver
+	now         func() time.Time
+	log         *slog.Logger
+	mu          sync.Mutex
 }
 
 // NewProbe is the probe over d (whose deadline is the probe's), handOver nil
@@ -89,6 +90,12 @@ func NewProbe(d *runner.Docker, helpers *volumes.Helpers, v *volumes.Volumes, n 
 
 // HandOver is the hand-over to qits-egress, nil when this runner keeps the login on the volume.
 func (p *Probe) HandOver() *HandOver { return p.handOver }
+
+// AgyHandOver is Antigravity's hand-over to qits-egress, nil when kept on the volume.
+func (p *Probe) AgyHandOver() *AgyHandOver { return p.agyHandOver }
+
+// SetAgyHandOver attaches an Antigravity hand-over to this probe.
+func (p *Probe) SetAgyHandOver(h *AgyHandOver) { p.agyHandOver = h }
 
 // FirstRun is the first-run keys, against the same volume under the same deadline.
 func (p *Probe) FirstRun() *FirstRun { return p.firstRun }
@@ -119,7 +126,7 @@ func (p *Probe) Probe(ctx context.Context, image string, pull Pull) protocol.Log
 		p.seedFirstRunKeys(ctx, image)
 	}
 	kimi := Kimi(p.runProbe(ctx, p.kimiSpec, image))
-	agy := Agy(p.runProbe(ctx, p.agySpec, image))
+	agy := p.agyState(ctx, image, true)
 	p.log.Info(fmt.Sprintf("system-runner's login probe on %s: claude %s, kimi %s, agy %s", volume, claude, kimi, agy))
 	return protocol.LoginState{Claude: claude, Kimi: kimi, Agy: agy, CheckedAt: &checkedAt, Volume: &volume}
 }
@@ -179,10 +186,25 @@ func (p *Probe) ClaudeState(ctx context.Context, image string, handOver bool) pr
 	return p.claudeState(ctx, image, handOver)
 }
 
-// AgyState is Antigravity CLI's login on the credential volume.
+// AgyState is Antigravity CLI's login on the credential volume (or qits-egress when handed over).
 func (p *Probe) AgyState(ctx context.Context, image string) protocol.LoginPresence {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.agyState(ctx, image, false)
+}
+
+func (p *Probe) agyState(ctx context.Context, image string, handOver bool) protocol.LoginPresence {
+	if p.agyHandOver != nil {
+		var kind Kind
+		if handOver {
+			kind = p.agyHandOver.HandOver(ctx, image)
+		} else {
+			kind = p.agyHandOver.OnVolume(ctx, image)
+		}
+		if kind == KindPlaceholder {
+			return p.agyHandOver.EgressPresence(ctx)
+		}
+	}
 	return Agy(p.runProbe(ctx, p.agySpec, image))
 }
 

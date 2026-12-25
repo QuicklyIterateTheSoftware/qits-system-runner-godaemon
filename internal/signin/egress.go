@@ -41,7 +41,10 @@ const (
 )
 
 // CredentialPath is the doors' path below the egress base.
-const CredentialPath = "/api/claude-credential"
+const (
+	CredentialPath    = "/api/claude-credential"
+	AgyCredentialPath = "/api/agy-credential"
+)
 
 // Answer is a door's answer: the status, and the body of a GET ("" for a PUT).
 type Answer struct {
@@ -64,7 +67,16 @@ type Bearer func(ctx context.Context) (string, error)
 // derived by edge.ApplicationURL), with bearer asked once per call. Redirects
 // are never followed: the bearer goes to qits-egress or nowhere.
 func HTTPDoor(base string, bearer Bearer) Door {
-	return &httpDoor{url: strings.TrimRight(base, "/") + CredentialPath, bearer: bearer, client: &http.Client{
+	return httpDoorAt(base, CredentialPath, bearer)
+}
+
+// HTTPAgyDoor is qits-egress's Antigravity (AGY) credential doors at base (qits-5265).
+func HTTPAgyDoor(base string, bearer Bearer) Door {
+	return httpDoorAt(base, AgyCredentialPath, bearer)
+}
+
+func httpDoorAt(base, path string, bearer Bearer) Door {
+	return &httpDoor{url: strings.TrimRight(base, "/") + path, bearer: bearer, client: &http.Client{
 		Transport: &http.Transport{
 			Proxy:               http.ProxyFromEnvironment,
 			DialContext:         (&net.Dialer{Timeout: doorConnectTimeout}).DialContext,

@@ -56,6 +56,8 @@ const (
 	SignInPrefix     = "sign-in-"
 	ClaudeCredential = "claude-credential"
 	ClaudeSignInHome = "claude-sign-in-home"
+	AgyCredential    = "agy-credential"
+	AgySignInHome    = "agy-sign-in-home"
 )
 
 // Label key suffixes of a lease container (LeaseContainers).
@@ -230,6 +232,12 @@ func (n Names) ClaudeCredential() string { return n.Node(ClaudeCredential) }
 
 // ClaudeSignInHome is qits-system-runner-claude-sign-in-home-<id8>.
 func (n Names) ClaudeSignInHome() string { return n.Node(ClaudeSignInHome) }
+
+// AgyCredential is qits-system-runner-agy-credential-<id8>.
+func (n Names) AgyCredential() string { return n.Node(AgyCredential) }
+
+// AgySignInHome is qits-system-runner-agy-sign-in-home-<id8>.
+func (n Names) AgySignInHome() string { return n.Node(AgySignInHome) }
 
 // SignIn is qits-system-runner-sign-in-<harness>-<id8>.
 func (n Names) SignIn(harness string) (string, error) {
