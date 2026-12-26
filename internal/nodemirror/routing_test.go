@@ -70,6 +70,7 @@ func TestAHealthyMirrorRoutesTheLeasesGitReadsThroughItAndPushesToGithost(t *tes
 // once per mirror container and process.
 func TestTheGitStateVolumeIsMadeReadableBeforeTheGitRoutingOncePerMirrorContainer(t *testing.T) {
 	f := newFixture(t)
+	f.fake.Volume(stateVol, nil)
 	stamp := f.stamp(on(), gateway)
 	f.mirrorIs(stamp, "running", "healthy")
 
@@ -101,6 +102,7 @@ func TestTheGitStateVolumeIsMadeReadableBeforeTheGitRoutingOncePerMirrorContaine
 
 func TestAStateVolumeThatCannotBeOpenedStillRoutesAndIsTriedAgain(t *testing.T) {
 	f := newFixture(t)
+	f.fake.Volume(stateVol, nil)
 	f.mirrorIs(f.stamp(on(), gateway), "running", "healthy")
 	f.fake.AnswerFor("run", nodemirror.OpenerArg0, 125, "", "docker: no space left on device")
 

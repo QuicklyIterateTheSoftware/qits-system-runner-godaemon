@@ -127,3 +127,18 @@ func TestTheScriptsMakeFillAndEmptyTheDirectory(t *testing.T) {
 	got, err = os.ReadFile(linked)
 	truth(t, err == nil && string(got) == "old", err)
 }
+
+// docker makes a volume it does not know: until the mirror was made anew, its volume of before is mounted.
+func TestTheMirrorOfBeforeIsReadFromItsOwnVolumeUntilItIsReplaced(t *testing.T) {
+	f := newFixture(t)
+	f.fake.Volume(oldVol, nil)
+	f.mirrorIs(staleStamp, "running", "healthy")
+	f.fake.AnswerFor("image-inspect", mirrorImg, 1, "", "Error: No such image: "+mirrorImg)
+	f.registry.answer = "not reachable" // so the replacement waits
+	f.on(on())
+	opened := f.opens()
+	truth(t, len(opened) == 1 && contains(opened[0], oldVol+":"+nodemirror.OpenerTarget), opened)
+	for _, c := range f.since(0) {
+		truth(t, !strings.Contains(strings.Join(c, " "), stateVol+":"), "never mounted before it is made", c)
+	}
+}

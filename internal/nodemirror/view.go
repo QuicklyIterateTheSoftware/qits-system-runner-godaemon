@@ -10,7 +10,6 @@ import (
 	"qits.wohlben.eu/qits-system-golib/protocol"
 
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/slots"
-	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/volumes"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/runner"
 )
 
@@ -212,15 +211,15 @@ func (a *Area) whole(ctx context.Context) sight {
 	if !a.gitOn() {
 		return sight{}
 	}
-	exists, err := volumes.Exists(ctx, a.docker, a.stateVolume, a.askDeadline())
+	volume, err := a.servedVolume(ctx)
 	if err != nil {
 		return sight{unsure: "whether " + a.stateVolume + " is there"}
 	}
-	if !exists {
+	if volume == "" {
 		return sight{not: a.stateVolume + " is not there yet"}
 	}
 	return sight{env: map[string]string{protocol.EnvNodeGitMirror: protocol.NodeGitDir},
-		views: []docker.VolumeView{docker.VolumeViewReadOnly(a.stateVolume, "", protocol.NodeGitDir)}}
+		views: []docker.VolumeView{docker.VolumeViewReadOnly(volume, "", protocol.NodeGitDir)}}
 }
 
 func (a *Area) repository(ctx context.Context, entry protocol.LeaseEntry) sight {
@@ -245,8 +244,12 @@ func (a *Area) repository(ctx context.Context, entry protocol.LeaseEntry) sight 
 	found := a.docker.RunWithin(ctx, argv, a.askDeadline())
 	switch {
 	case found.OK():
+		volume, err := a.servedVolume(ctx)
+		if err != nil || volume == "" {
+			return sight{unsure: "which volume holds the node mirror's repositories"}
+		}
 		return sight{env: map[string]string{protocol.EnvNodeGitObjects: repo.ObjectsPath()},
-			views: []docker.VolumeView{docker.VolumeViewReadOnly(a.stateVolume, repo.ObjectsSubpath(), repo.ObjectsPath())}}
+			views: []docker.VolumeView{docker.VolumeViewReadOnly(volume, repo.ObjectsSubpath(), repo.ObjectsPath())}}
 	case Absent(found):
 		return sight{not: fmt.Sprintf("the mirror does not hold %s/%s", repo.ProjectID, repo.Name)}
 	}

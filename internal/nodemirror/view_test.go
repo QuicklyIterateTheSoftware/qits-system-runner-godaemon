@@ -366,7 +366,7 @@ func TestAnInspectThatCannotSayWhetherTheStateVolumeIsThereIsAskedAgain(t *testi
 	eq(t, "", f.a.GitWaits(slots.Preparer, preparer()))
 	env, views = f.a.GitObjects(slots.Preparer, preparer())
 	none(t, env, views)
-	eq(t, 3, len(f.fake.CallsOf("volume")), f.fake.Calls())
+	eq(t, 4, len(f.fake.CallsOf("volume")), "that of before is asked for too", f.fake.Calls())
 	eq(t, []string{"INFO system-runner gives the preparer l2 no node git mirror: " + stateVol + " is not there yet"},
 		f.said("INFO"))
 }

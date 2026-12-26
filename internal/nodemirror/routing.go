@@ -242,18 +242,22 @@ func (a *Area) openState(ctx context.Context) {
 	if image == "" {
 		return
 	}
+	volume, err := a.servedVolume(ctx)
+	if err != nil || volume == "" {
+		return // asked again at the next look
+	}
 	spec := a.helpers.Removed(image, a.helpers.Name(a.writer)).Network("none").
-		Volume(a.stateVolume+":"+OpenerTarget).Entrypoint("/bin/sh").Args("-c", OpenScript, OpenerArg0).Build()
+		Volume(volume+":"+OpenerTarget).Entrypoint("/bin/sh").Args("-c", OpenScript, OpenerArg0).Build()
 	opened := a.help(ctx, spec, "")
 	if !opened.OK() {
 		a.log.Warn(fmt.Sprintf("system-runner could not make %s readable for its release leases, so their checkouts"+
-			" borrow no objects from it: %s", a.stateVolume, names.Brief(opened.Detail())))
+			" borrow no objects from it: %s", volume, names.Brief(opened.Detail())))
 		return
 	}
 	a.mu.Lock()
 	a.stateOpen = true
 	a.mu.Unlock()
-	a.log.Info(fmt.Sprintf("system-runner made %s readable for its release leases", a.stateVolume))
+	a.log.Info(fmt.Sprintf("system-runner made %s readable for its release leases", volume))
 }
 
 // help runs one helper (qits-4386 part 4): a unique name, the owner label, and

@@ -91,6 +91,22 @@ func (a *Area) emptyDirectory(ctx context.Context) string {
 	return ""
 }
 
+// servedVolume is the volume that holds the repositories now: that of before until the mirror was made anew,
+// "" when neither is there. It is asked before every mount: docker makes a volume it does not know, and this
+// one would then be a volume of its own instead of the directory.
+func (a *Area) servedVolume(ctx context.Context) (string, error) {
+	for _, volume := range []string{a.stateVolume, a.oldVolume} {
+		there, err := volumes.Exists(ctx, a.docker, volume, a.askDeadline())
+		if err != nil {
+			return "", err
+		}
+		if there {
+			return volume, nil
+		}
+	}
+	return "", nil
+}
+
 // dropOldVolume removes the volume of before once the mirror is healthy on the directory and nothing
 // mounts it any more: a release that began before still reads it.
 func (a *Area) dropOldVolume(ctx context.Context) {
