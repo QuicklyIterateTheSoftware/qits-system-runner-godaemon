@@ -161,13 +161,13 @@ func TestTheVolumeOfBeforeStaysWhileTheMirrorsGitIsNotReady(t *testing.T) {
 	truth(t, there, f.probe.all())
 }
 
-func TestACopyThatFailedIsNotTriedAgain(t *testing.T) {
+func TestACopyThatTookTooLongIsNotTriedAgain(t *testing.T) {
 	f := newFixture(t)
 	f.fake.Volume(oldVol, nil)
 	f.mirrorAbsent()
-	f.fake.AnswerFor("run", nodemirror.PrepareArg0, 137, "", "killed")
+	f.fake.Hang("run-rm+"+nodemirror.PrepareArg0, time.Minute)
 	f.on(on())
-	f.fake.AnswerFor("run", nodemirror.PrepareArg0, 0, "", "")
+	f.fake.Hang("run-rm+"+nodemirror.PrepareArg0, 0)
 	f.on(on())
 	made := f.prepares()
 	truth(t, len(made) == 2 && contains(made[0], oldVol+":/old:ro") && !contains(made[1], oldVol+":/old:ro"), made)
@@ -225,4 +225,26 @@ func TestHelpersAtOnceMakeOneWholeDirectory(t *testing.T) {
 	}
 	got, _ := os.ReadDir(filepath.Join(root, "mirror/githost"))
 	eq(t, files, len(got))
+}
+
+// Without room the mirror fills itself, for which it needs the room of the volume of before.
+func TestWithoutRoomTheVolumeOfBeforeGoesBeforeGitIsReady(t *testing.T) {
+	f := newFixture(t)
+	f.fake.Volume(oldVol, nil)
+	f.probe.answer("http://"+gateway+":47380/ready", refused)
+	f.mirrorAbsent()
+	f.fake.AnswerFor("run", nodemirror.PrepareArg0, 0, "no room to copy 2 KB, 1 KB are free: the mirror starts empty\n", "")
+	f.on(on())
+	f.mirrorIs(f.stamp(on(), gateway), "running", "starting")
+	f.on(on())
+	_, there := f.fake.Volumes()[oldVol]
+	truth(t, !there)
+}
+
+func TestAStoppedMirrorIsStartedAlsoWhenTheHelperFails(t *testing.T) {
+	f := newFixture(t)
+	f.fake.AnswerFor("run", nodemirror.PrepareArg0, 125, "", "docker: no space left on device")
+	f.mirrorIs(f.stamp(on(), gateway), "exited", "")
+	f.on(on())
+	truth(t, f.has("start", mirrorName), f.fake.Calls())
 }

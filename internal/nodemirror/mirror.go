@@ -233,6 +233,8 @@ type Options struct {
 	// AskAgain is when a lease docker did not answer for is looked at again
 	// (qits-4677); 0 is AskAgainAfter, negative is never (tests).
 	AskAgain time.Duration
+	// CopyWithin bounds the copy of the old git volume; 0 for CopyDeadline.
+	CopyWithin time.Duration
 }
 
 // Area is the ported node mirror. Java: NodeMirrorPlane, NodeImages, NodeGitObjectsView.
@@ -289,7 +291,9 @@ type Area struct {
 	foreignWarned bool
 	resetWarned   int64
 	oldGone       bool // oldVolume is known to be gone
-	copyFailed    bool // the copy of oldVolume failed once
+	copyFailed    bool // the copy of oldVolume took too long once
+	copyWithin    time.Duration
+	noRoom        bool // there was no room to copy oldVolume
 	pulling       *pulling
 
 	stop     chan struct{}
@@ -312,7 +316,7 @@ func New(env runner.Env, o Options) (*Area, error) {
 		resetsAt: filepath.Join(env.Settings.StateDir, ResetsFile), lookEvery: o.LookEvery,
 		askAgain: o.AskAgain, asked: map[string]*asking{}, leaseArtifacts: map[string]string{},
 		writeAgain: map[string]int{}, timedOutHelpers: map[string]bool{},
-		gitReach: reach{what: "git"}, artifactsReach: reach{what: "artifacts"}, stop: make(chan struct{})}
+		copyWithin: o.CopyWithin, gitReach: reach{what: "git"}, artifactsReach: reach{what: "artifacts"}, stop: make(chan struct{})}
 	if a.helper == nil {
 		own := &ownImage{docker: env.Docker}
 		a.helper = own.get
@@ -825,12 +829,12 @@ func (a *Area) reconcile(ctx context.Context, cfg protocol.NodeMirror) {
 		a.foreignWarned = false
 		if built.Stamp == seen.Stamp {
 			a.settle()
-			if cfg.Git && !up(seen) && !a.prepareDirectory(ctx) {
-				return // docker starts no container whose directory is gone
+			if cfg.Git && !up(seen) {
+				a.prepareDirectory(ctx) // docker starts no container whose directory is gone
 			}
 			a.startStopped(ctx, seen)
-			if cfg.Git && seen.Healthy() {
-				a.dropOldVolume(ctx)
+			if cfg.Git && up(seen) {
+				a.dropOldVolume(ctx, built)
 			}
 			return
 		}
@@ -1133,13 +1137,24 @@ func (a *Area) createVolume(ctx context.Context, volume, purpose string) bool {
 		a.log.Warn(fmt.Sprintf("system-runner could not create %s: %s", volume, made.Detail()))
 		return false
 	}
-	if volume != a.stateVolume || a.namesDirectory(ctx) {
+	if volume != a.stateVolume {
 		return true
+	}
+	is, known := a.namesDirectory(ctx)
+	if is {
+		return true
+	}
+	if !known {
+		a.log.Warn("system-runner runs no node mirror yet: docker did not say what " + volume + " is")
+		return false
 	}
 	// Nothing in it is needed: the directory has the repositories.
 	why := a.removeVolume(ctx, volume)
 	if why == "" {
-		if made := a.run(ctx, argv, err); made.OK() && a.namesDirectory(ctx) {
+		if made := a.run(ctx, argv, err); made.OK() {
+			is, _ = a.namesDirectory(ctx)
+		}
+		if is {
 			a.log.Warn(fmt.Sprintf("system-runner made %s anew: it was not %s", volume, GitDirectory))
 			return true
 		}

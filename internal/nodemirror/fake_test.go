@@ -273,7 +273,7 @@ func (f *fixture) area() *nodemirror.Area {
 	}
 	a, err := nodemirror.New(env, nodemirror.Options{Plane: f.plane, Registry: registry,
 		HelperImage: func(context.Context) string { return f.helper }, Probe: f.probe.probe, Helpers: helpers,
-		LookEvery: -1, AskAgain: f.askAgain})
+		LookEvery: -1, AskAgain: f.askAgain, CopyWithin: 50 * time.Millisecond})
 	if err != nil {
 		f.t.Fatal(err)
 	}

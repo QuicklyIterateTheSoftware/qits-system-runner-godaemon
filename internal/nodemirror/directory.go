@@ -28,6 +28,8 @@ const (
 	// CopyDeadline bounds the one copy, about 2 GB from disk to disk.
 	CopyDeadline = 10 * time.Minute
 
+	noRoom, copyFailed = "no room", "the copy failed"
+
 	// lockScript has one helper work on the directory at a time: one whose runner ended, or which was given up
 	// after its deadline, may still run.
 	lockScript = `set -eu
@@ -47,17 +49,17 @@ rm -rf mirror/.githost.part
 if [ -d ` + OldTarget + ` ]; then
   need=$(du -sk ` + OldTarget + ` | cut -f1)
   free=$(df -Pk mirror | awk 'NR == 2 { print $4 }')
-  if [ "$need" -ge "$free" ]; then
-    echo "no room to copy $need KB, $free KB are free: the mirror starts empty"
+  if [ $((need + 5000000)) -ge "$free" ]; then # and 5 GB for everybody else on the node
+    echo "` + noRoom + ` to copy $need KB, $free KB are free: the mirror starts empty"
   elif ! cp -a ` + OldTarget + ` mirror/.githost.part; then
-    echo 'the copy failed: the mirror starts empty'
+    echo '` + copyFailed + `: the mirror starts empty'
     rm -rf mirror/.githost.part
   fi
 fi
 mkdir -p mirror/.githost.part
 chown 10001:10001 mirror/.githost.part
 chmod 0755 mirror/.githost.part
-sync
+sync -f mirror/.githost.part
 mv -T mirror/.githost.part mirror/githost
 `
 	// EmptyScript ends the repositories, at once for whoever looks. What a workspace links stays with it.
@@ -82,14 +84,20 @@ func (a *Area) prepareDirectory(ctx context.Context) bool {
 	if old && !a.copyFailed {
 		run = run.Volume(a.oldVolume + ":" + OldTarget + ":ro")
 	}
-	made := a.helpFor(ctx, run.Entrypoint("/bin/sh").Args("-c", PrepareScript, PrepareArg0).Build(), "", CopyDeadline)
+	within := a.copyWithin
+	if within <= 0 {
+		within = CopyDeadline
+	}
+	made := a.helpFor(ctx, run.Entrypoint("/bin/sh").Args("-c", PrepareScript, PrepareArg0).Build(), "", within)
 	if !made.OK() {
-		a.copyFailed = old // the next try starts empty rather than have the node wait for another copy
+		a.copyFailed = old && made.TimedOut // the next try starts empty rather than have the node wait for another copy
 		a.log.Warn(fmt.Sprintf("system-runner runs no node mirror: %s could not be made: %s", GitDirectory, names.Brief(made.Detail())))
 		return false
 	}
 	if said := names.Brief(made.Stdout); said != "" {
 		a.log.Warn("system-runner made " + GitDirectory + ": " + said)
+		// The mirror needs the room of the old volume to fill itself.
+		a.noRoom = strings.HasPrefix(said, noRoom)
 	}
 	return true
 }
@@ -125,20 +133,20 @@ func (a *Area) servedVolume(ctx context.Context) (string, error) {
 }
 
 // namesDirectory tells whether the git volume, which exists, is GitDirectory: docker answers a create with the
-// volume of that name it has, whatever that one is.
-func (a *Area) namesDirectory(ctx context.Context) bool {
+// volume of that name it has, whatever that one is. known is false when docker did not say.
+func (a *Area) namesDirectory(ctx context.Context) (is, known bool) {
 	argv, err := a.docker.Argv.VolumeInspectFormat(a.stateVolume, `{{index .Options "device"}}`)
 	got := a.run(ctx, argv, err)
-	return got.OK() && strings.TrimSpace(got.Stdout) == GitDirectory
+	return got.OK() && strings.TrimSpace(got.Stdout) == GitDirectory, got.OK()
 }
 
 // dropOldVolume removes the volume of before once the mirror on the directory answers that its git is ready
-// (healthy only says that it runs) and nothing mounts it any more: a release that began before still reads it.
-func (a *Area) dropOldVolume(ctx context.Context) {
+// (healthy only says that it runs), or at once when there was no room to copy it, and nothing mounts it any more: a release that began before still reads it.
+func (a *Area) dropOldVolume(ctx context.Context, built Desired) {
 	a.mu.Lock()
-	ready := a.gitReach.last == "reached"
+	ready := a.gitReach.last == "reached" && a.gitReach.reachedFor == built.Stamp+"@"+built.Gateway
 	a.mu.Unlock()
-	if a.oldGone || !ready {
+	if a.oldGone || !ready && !a.noRoom {
 		return
 	}
 	there, err := volumes.Exists(ctx, a.docker, a.oldVolume, a.askDeadline())
