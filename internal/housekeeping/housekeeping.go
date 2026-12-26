@@ -57,6 +57,10 @@ type Options struct {
 	// PROTECTED beyond what this area knows (the estate's images, the builder's,
 	// its own): the node mirror's and the probe image, from the Ack.
 	ProtectedImages func() []string
+	// CleanBuilder deletes from the runner's own builder what no pin and no
+	// build needs (qits-5447), and answers the bytes, a summary, or why it
+	// failed; nil leaves the builder's store alone.
+	CleanBuilder func(ctx context.Context, dryRun bool, pins []string) (reclaimed int64, detail, failure string)
 	// BuildRunning is whether an image build lease runs on the node now
 	// (qits-4367, BUSY); nil reads the newest estate this area saw (see
 	// ImageBuildRunning).
@@ -111,6 +115,7 @@ func New(env runner.Env, passes []runner.HousekeepingPass, o Options) *Area {
 		Scope:        a.scopeNow,
 		Protected:    a.protectedImages,
 		OwnBuilder:   a.runningBuilder,
+		CleanBuilder: o.CleanBuilder,
 		Now:          env.Clock,
 		BuildRunning: a.buildRunning,
 		Sleep:        o.Sleep,

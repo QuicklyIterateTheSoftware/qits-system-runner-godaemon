@@ -6,6 +6,7 @@ import (
 
 	"qits.wohlben.eu/qits-system-golib/protocol"
 
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/pulls"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/runner"
 )
 
@@ -34,8 +35,9 @@ type BuilderResolvers interface {
 // lease's create (EnsureBuilder, on that lease's lane), never from here; the
 // checks read without Ensure's slot.
 type Area struct {
-	env  runner.Env
-	base *Plane
+	env    runner.Env
+	base   *Plane
+	keeper *Keeper
 
 	mu        sync.Mutex
 	plane     *Plane
@@ -54,7 +56,10 @@ func New(env runner.Env, resolvers func(ctx context.Context) []string) (*Area, e
 	if err != nil {
 		return nil, err
 	}
-	return &Area{env: env, base: base, plane: base}, nil
+	a := &Area{env: env, base: base, plane: base}
+	a.keeper = NewKeeper(env.Docker, a.Plane, env.Settings.StateDir, pulls.DiskUnder(env.Settings.StateDir),
+		env.Runner.PullReserve.Bytes, env.Clock, env.Logger(area))
+	return a, nil
 }
 
 // ResolversOf is v's BuilderResolvers when it has them, else nil.
@@ -151,6 +156,9 @@ func (a *Area) EnsureBuilder(ctx context.Context) string { return a.Plane().Ensu
 func (a *Area) ConnectBuilder(ctx context.Context, container string) string {
 	return a.Plane().Connect(ctx, container)
 }
+
+// SharedBuilds is the image builds of release requests on the builder (qits-5447).
+func (a *Area) SharedBuilds() *Keeper { return a.keeper }
 
 // RegistryToml is the builder's registry tables now (qits-3959).
 func (a *Area) RegistryToml() string { return a.Plane().RegistryToml() }

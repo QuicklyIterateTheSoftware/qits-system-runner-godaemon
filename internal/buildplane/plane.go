@@ -58,18 +58,12 @@ printf '%s' "$BUILDKITD_TOML" > /etc/buildkit/buildkitd.toml
 exec buildkitd --addr unix:///run/buildkit/buildkitd.sock --addr tcp://0.0.0.0:1234
 `
 
-// workerToml is the CI runner's worker table verbatim. Java: BuildPlane.WORKER_TOML.
+// workerToml is the builder's worker table. BuildKit's own GC is off
+// (qits-5447): it deletes by size and age, and the Keeper deletes by the pins.
 const workerToml = `[worker.oci]
   networkMode = "host"
-  gc = true
+  gc = false
   max-parallelism = %d
-[[worker.oci.gcpolicy]]
-  keepDuration = "72h"
-[[worker.oci.gcpolicy]]
-  maxUsedSpace = "20GB"
-[[worker.oci.gcpolicy]]
-  all = true
-  maxUsedSpace = "20GB"
 `
 
 // PlatformNames are qits-containers' platform builder and its volume: never

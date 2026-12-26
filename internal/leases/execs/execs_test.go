@@ -1165,6 +1165,70 @@ func TestAnOwnBuilderCommandGetsTheBuildersRegistryTablesOfNow(t *testing.T) {
 	})
 }
 
+type sharedFake struct {
+	mu                    sync.Mutex
+	refusal, address      string
+	begun, ended, dropped []string
+	runs                  map[string]bool
+}
+
+func (s *sharedFake) Refusal(context.Context) string { return s.refusal }
+func (s *sharedFake) Begin(_ context.Context, exec, request, image, _ string) (string, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.begun = append(s.begun, exec+" "+request+" "+image)
+	s.runs[exec] = s.address != ""
+	return s.address, "no builder"
+}
+func (s *sharedFake) Abandon(exec string) { s.dropped = append(s.dropped, exec) }
+func (s *sharedFake) Runs(exec string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.runs[exec]
+}
+func (s *sharedFake) End(_ context.Context, exec string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.runs[exec] {
+		s.runs[exec], s.ended = false, append(s.ended, exec)
+	}
+}
+
+// qits-5447: a build that asks for the shared builder gets its address, and
+// only from the runner; one that cannot have it builds with its request's own.
+func TestASharedImageBuildGetsTheBuildersAddressAndIsEnded(t *testing.T) {
+	shells(t, func(t *testing.T, h *harness) {
+		e := preparerWith(map[string]string{protocol.EnvReleaseImageBuilder: protocol.ImageBuilderRootless})
+		e.Role, e.WorkVolume = nil, ptr("rel-me")
+		h.put(e)
+		s := &sharedFake{address: "tcp://b:1234", runs: map[string]bool{}}
+		x := h.newExecs(filepath.Join(h.dir, "docker"), func(d *Deps) {
+			d.Shared, d.Exited = s, func(string, protocol.ExecReport) {}
+		})
+		run := func(id string, env map[string]string) protocol.ExecResult {
+			env[EnvBuildkitHost] = "tcp://spoofed:1"
+			return h.askOn(x, ask{op: protocol.ExecStart, execID: id, workdir: h.work, env: env,
+				argv: []string{"sh", "-c", `printf '%s\n' "${` + EnvBuildkitHost + `-unset}"`}})
+		}
+		log := func(id string) string {
+			h.await(func() bool { return exists(h.ed(id) + "/exit") })
+			return strings.TrimSpace(h.read(h.ed(id) + "/log"))
+		}
+		status(t, protocol.StatusOK, run("e-s1", map[string]string{EnvSharedImage: "svc docker"}))
+		eq(t, "tcp://b:1234", log("e-s1"))
+		h.await(func() bool { s.mu.Lock(); defer s.mu.Unlock(); return len(s.ended) == 1 })
+		eq(t, e.LeaseID+"/e-s1 rel-me svc docker", s.begun[0])
+		status(t, protocol.StatusOK, run("e-s2", map[string]string{}))
+		eq(t, "unset", log("e-s2"))
+		s.address = ""
+		status(t, protocol.StatusOK, run("e-s3", map[string]string{EnvSharedImage: "svc"}))
+		eq(t, "unset", log("e-s3"))
+		s.refusal = "the node's disk has 1 GiB free"
+		status(t, protocol.StatusRefused, run("e-s4", map[string]string{EnvSharedImage: "svc"}))
+		eq(t, 2, len(s.begun))
+	})
+}
+
 func TestAPanicIsAFailedAnswerNamingIt(t *testing.T) {
 	x := New(Deps{Names: names.New(target), Entry: func(string) (protocol.LeaseEntry, bool) { panic("estate unreadable") }})
 	r := x.Exec(context.Background(), protocol.Exec{RequestID: "x", Op: protocol.ExecStates, LeaseID: l1})

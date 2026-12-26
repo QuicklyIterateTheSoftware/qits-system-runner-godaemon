@@ -117,6 +117,25 @@ the volume `qits-system-runner-mirror-git-<id8>`, which only names it.
   not fill it again: reset the git mirror after that upgrade. Until the mirror is replaced then, a release may fail once.
 - **One runner per host:** the path does not carry the runner's id.
 
+## The shared image builder
+
+The node has one BuildKit (`internal/buildplane`). The image builds of all release requests may run in it at once, so a base
+image is unpacked once for the node (qits-5447).
+
+- **Who uses it:** a release command that sets `QITS_IMAGE_BUILD_SHARED` to a name for its image. The runner connects the
+  command's container to the build network and gives it the address in `QITS_IMAGE_BUILD_BUILDKIT_HOST`. When the builder
+  cannot be had, the address is missing and the command uses its request's own BuildKit.
+- **What stays:** what is in use, plus the latest. That is the base images a pin names, the newest release of each image, all
+  layers of the builds of open release requests, and all layers of the latest build of each image, its earlier stages too.
+  No size and no age decides; BuildKit's own clean-up is off.
+- **When the rest goes:** after every build, and when `GC_BUILD_CACHE` brings the pins (`keepImages`). `GC_BUILD_CACHE`
+  without pins uses the last ones.
+- **When nothing goes:** the runner has no pins or no estate yet, the builder does not list its store, or a container the
+  runner has no record of builds there.
+- **A short disk:** with less free than the pull reserve, no build starts (`REFUSED`, which qits-release reads as a wait) and
+  the runner cleans up. It deletes nothing that is in use to make room.
+- **Its memory** is the state file `shared-builds.json`: the pins, and the layers of each build.
+
 ## Replacing the node mirror
 
 A release command reads its git, artifacts and images through the node mirror and cannot resume a download. So a healthy

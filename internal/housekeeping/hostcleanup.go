@@ -30,8 +30,9 @@ import (
 //     only a DANGLING one goes; an UNPINNED one is kept OUT_OF_SCOPE.
 //   - volumes: an anonymous volume no container mounts, older than minAge; on
 //     OWN nothing goes.
-//   - build cache: docker's builder cache and the runner's own buildkitd's down
-//     to keepStorageBytes, on NODE each buildx_buildkit_* builder's too.
+//   - build cache: docker's builder cache down to keepStorageBytes, on NODE
+//     each buildx_buildkit_* builder's too; the runner's own buildkitd's by the
+//     pins (qits-5447).
 //
 // A missing value is never the destructive one: no request or dryRun is a dry
 // run, no minAge is the default age.
@@ -54,6 +55,8 @@ type HostCleanup struct {
 	Protected func(ctx context.Context) []string
 	// OwnBuilder is the runner's own buildkitd container while it runs.
 	OwnBuilder func(ctx context.Context) (string, bool)
+	// CleanBuilder deletes from it by the pins (Options.CleanBuilder); nil leaves it alone.
+	CleanBuilder func(ctx context.Context, dryRun bool, pins []string) (reclaimed int64, detail, failure string)
 	// Now is the clock minAge is measured on.
 	Now func() time.Time
 	// BuildRunning is whether an image build lease runs on the node now; asked in process.
@@ -333,7 +336,7 @@ func (c *HostCleanup) BuildCacheRequest(ctx context.Context, gc *string) Report 
 	if err != nil {
 		return refusedReport(err.Error())
 	}
-	return c.BuildCache(ctx, dryRunOf(body), keep, builderKeep)
+	return c.BuildCache(ctx, dryRunOf(body), keep, builderKeep, stringsOf(body["keepImages"])...)
 }
 
 // requestBody: nil or blank is an empty object, anything else must be one.
@@ -777,8 +780,10 @@ func volumeCreatedAt(ls []string) (time.Time, bool) {
 
 // --- build cache -------------------------------------------------------------------------------
 
-// BuildCache is GC_BUILD_CACHE.
-func (c *HostCleanup) BuildCache(ctx context.Context, dryRun bool, keepStorageBytes, builderKeepStorageBytes int64) Report {
+// BuildCache is GC_BUILD_CACHE. The runner's own builder is cleaned by the
+// pins, never by size (qits-5447): keepImages are the pins of now, and with
+// none the ones it was given last.
+func (c *HostCleanup) BuildCache(ctx context.Context, dryRun bool, keepStorageBytes, builderKeepStorageBytes int64, keepImages ...string) Report {
 	applied := c.ScopeNow()
 	argv := c.Docker.Argv
 	hostArgv := argv.BuildxDu()
@@ -790,17 +795,15 @@ func (c *HostCleanup) BuildCache(ctx context.Context, dryRun bool, keepStorageBy
 	}
 	report := &CacheReport{Scope: applied, TargetID: c.TargetID, DryRun: dryRun,
 		Host: c.cache(ctx, hostArgv, dryRun), Builders: []CacheRow{}}
-	if c.OwnBuilder != nil {
+	if c.OwnBuilder != nil && c.CleanBuilder != nil {
+		// Asked also when the builder is down: the pins are kept for its next build.
+		reclaimed, detail, failure := c.CleanBuilder(ctx, dryRun, keepImages)
 		if own, ok := c.OwnBuilder(ctx); ok {
-			command := []string{"buildctl", "du"}
-			if !dryRun {
-				command = []string{"buildctl", "prune", "--keep-storage", strconv.FormatInt(Megabytes(keepStorageBytes), 10)}
+			row := CacheRow{Container: own, ReclaimedBytes: reclaimed, Detail: ptr(brief(detail))}
+			if failure != "" {
+				row = CacheRow{Container: own, Error: ptr(brief(failure))}
 			}
-			if execArgv, err := argv.Exec(own, command); err == nil {
-				row := c.cache(ctx, execArgv, dryRun)
-				row.Container = own
-				report.Builders = append(report.Builders, row)
-			}
+			report.Builders = append(report.Builders, row)
 		}
 	}
 	if applied == ScopeNode {

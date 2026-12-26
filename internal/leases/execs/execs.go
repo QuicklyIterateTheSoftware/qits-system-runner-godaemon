@@ -194,6 +194,8 @@ type Deps struct {
 	MirrorWaits func() *string
 	// BuilderRegistries is the shared builder's registry tables now; "": none.
 	BuilderRegistries func() string
+	// Shared is the image builds on the node's shared builder (qits-5447); nil: none.
+	Shared SharedBuilds
 	// Exited is told a watched command's terminal state (the exec-exited frame).
 	Exited func(leaseID string, report protocol.ExecReport)
 	// RunStdin runs a START; Forked when nil.
@@ -208,6 +210,24 @@ type Deps struct {
 	// LookDeadline is a suite's; 0 is LookDeadline.
 	LookDeadline time.Duration
 }
+
+// SharedBuilds is the node's shared image builder as a command uses it
+// (buildplane.Keeper). exec is the lease and command id.
+type SharedBuilds interface {
+	Refusal(ctx context.Context) string
+	Begin(ctx context.Context, exec, request, image, container string) (address, why string)
+	Abandon(exec string)
+	Runs(exec string) bool
+	End(ctx context.Context, exec string)
+}
+
+// An image build that asks for the shared builder names its image in
+// EnvSharedImage; the runner answers with the builder's address in
+// EnvBuildkitHost, or leaves it unset, and the build uses its request's own.
+const (
+	EnvSharedImage  = "QITS_IMAGE_BUILD_SHARED"
+	EnvBuildkitHost = "QITS_IMAGE_BUILD_BUILDKIT_HOST"
+)
 
 // limit keeps a START and a held shrink of one lease apart (qits-4348): a
 // START holds the read lock until its command runs, and is counted; a held
@@ -501,6 +521,7 @@ func (e *Execs) start(ctx context.Context, r protocol.Exec, entry protocol.Lease
 	}
 	command := []string{"sh", "-c", Start, "qits-exec", Inner, e.dir(execID), e.secretsDir(execID), e.d.Cgroup}
 	env := e.EnvOf(r, entry)
+	delete(env.Env, EnvBuildkitHost)
 	l := e.limitOf(r.LeaseID)
 	locked := false
 	for until := time.Now().Add(StartWait); ; {
@@ -520,6 +541,24 @@ func (e *Execs) start(ctx context.Context, r protocol.Exec, entry protocol.Lease
 	if !locked {
 		e.log.Warn(fmt.Sprintf("system-runner starts exec %s in lease %s while its memory limit is still being set", execID, r.LeaseID))
 	}
+	shared := false
+	if image := env.Env[EnvSharedImage]; image != "" && e.d.Shared != nil && !e.d.Shared.Runs(key2(r.LeaseID, execID)) {
+		if _, builder := e.policy(entry); builder {
+			why := e.d.Shared.Refusal(ctx)
+			if why != "" {
+				if locked {
+					l.lock.RUnlock()
+				}
+				return *refused(r, why)
+			}
+			address := ""
+			if address, why = e.d.Shared.Begin(ctx, key2(r.LeaseID, execID), deref(entry.WorkVolume), image, container); address != "" {
+				env.Env[EnvBuildkitHost], shared = address, true
+			} else {
+				e.log.Warn(fmt.Sprintf("system-runner's exec %s in lease %s builds with its request's own builder: %s", execID, r.LeaseID, why))
+			}
+		}
+	}
 	ran := e.d.RunStdin(ctx, e.execArgv(container, true, command), StdinOf(env.Env, env.Unset, workdir, r.Argv, r.SecretFiles), e.d.Docker.Deadline)
 	if ran.OK() || ran.TimedOut { // timed out, the command may run
 		e.mu.Lock()
@@ -532,6 +571,9 @@ func (e *Execs) start(ctx context.Context, r protocol.Exec, entry protocol.Lease
 	l.started()
 	if locked {
 		l.lock.RUnlock()
+	}
+	if shared && !ran.OK() && !ran.TimedOut {
+		e.d.Shared.Abandon(key2(r.LeaseID, execID))
 	}
 	if ran.ExitCode == 71 {
 		return *refused(r, "exec "+execID+" exists already")
@@ -979,6 +1021,9 @@ func (e *Execs) Set(leaseID string, look Look, set func()) *ShrinkWait {
 
 // ended notes that a command is known to have ended: only a log read after that is its whole log.
 func (e *Execs) ended(leaseID, execID string) {
+	if key := key2(leaseID, execID); e.d.Shared != nil && e.d.Shared.Runs(key) {
+		go e.d.Shared.End(context.Background(), key)
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if at, ok := e.unread[key2(leaseID, execID)]; ok && at.IsZero() {

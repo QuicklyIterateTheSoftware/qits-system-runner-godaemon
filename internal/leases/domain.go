@@ -14,6 +14,7 @@ import (
 
 	"qits.wohlben.eu/qits-system-golib/protocol"
 
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/buildplane"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/identity"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/containers"
 	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/execs"
@@ -133,6 +134,10 @@ func NewWith(env runner.Env, deps Deps, seams Seams) (*Domain, error) {
 	ed := execs.Deps{Docker: env.Docker, Names: d.names, Containers: d.containers, Entry: d.entryOf,
 		Bound: d.holdsReleaseWork, NodeArtifacts: d.artifacts, Policy: policyOf, MirrorWaits: d.mirrorWaits,
 		BuilderRegistries: d.builderRegistries, Exited: d.exited, Log: log, Now: env.Clock}
+	if k := d.sharedBuilds(); k != nil {
+		k.UseRequests(func(request string) (open, known bool) { return d.holdsWorkKey(request), d.latest() != nil })
+		ed.Shared = k
+	}
 	if seams.Execs != nil {
 		seams.Execs(&ed)
 	}
@@ -204,6 +209,32 @@ func (d *Domain) mirrorWaits() *string {
 		return &why
 	}
 	return nil
+}
+
+// sharedBuilds is the release requests' image builds on the node's builder (qits-5447); nil: none.
+func (d *Domain) sharedBuilds() *buildplane.Keeper {
+	if p, ok := d.deps.BuildPlane.(interface{ SharedBuilds() *buildplane.Keeper }); ok {
+		return p.SharedBuilds()
+	}
+	return nil
+}
+
+// CleanBuilder deletes from the node's builder what no pin and no build needs
+// (housekeeping: GC_BUILD_CACHE). pins replace the ones it has, unless empty.
+func (d *Domain) CleanBuilder(ctx context.Context, dryRun bool, pins []string) (reclaimed int64, detail, failure string) {
+	k := d.sharedBuilds()
+	if k == nil {
+		return 0, "", "this runner has no builder"
+	}
+	k.Pin(pins)
+	c := k.Clean(ctx, dryRun)
+	if c.Err != "" {
+		return 0, "", c.Err
+	}
+	if !dryRun {
+		reclaimed = c.Bytes
+	}
+	return reclaimed, c.String(), ""
 }
 
 func (d *Domain) builderRegistries() string {

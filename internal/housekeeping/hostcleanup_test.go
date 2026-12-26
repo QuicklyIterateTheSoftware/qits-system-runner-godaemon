@@ -3,6 +3,7 @@ package housekeeping
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -53,6 +54,9 @@ type cleanupFixture struct {
 	builder  string
 	building bool
 	pauses   []time.Duration
+	cleaned  []string
+	reclaims int64
+	fails    string
 }
 
 func newCleanupFixture() *cleanupFixture {
@@ -61,6 +65,10 @@ func newCleanupFixture() *cleanupFixture {
 	c.Scope = func() Scope { return f.scope }
 	c.Protected = func(context.Context) []string { return []string{"registry.qits.example/qits/workspace:1"} }
 	c.OwnBuilder = func(context.Context) (string, bool) { return f.builder, f.builder != "" }
+	c.CleanBuilder = func(_ context.Context, dryRun bool, pins []string) (int64, string, string) {
+		f.cleaned = append(f.cleaned, fmt.Sprintf("dryRun=%t pins=%v", dryRun, pins))
+		return f.reclaims, "kept 3 layers", f.fails
+	}
 	c.Now = func() time.Time { return hcNow }
 	c.BuildRunning = func() bool { return f.building }
 	c.Sleep = func(_ context.Context, d time.Duration) error { f.pauses = append(f.pauses, d); return nil }
@@ -498,16 +506,16 @@ func TestAnonymityIsTheHexNameOrDockersLabel(t *testing.T) {
 
 // --- build cache -------------------------------------------------------------------------------
 
-func TestTheBuildCachePruneBoundsDockersCacheAndTheRunnersBuilderByTheKeepStorage(t *testing.T) {
+func TestTheBuildCachePruneBoundsDockersCacheAndCleansTheRunnersBuilderByThePins(t *testing.T) {
 	f := newCleanupFixture()
 	f.scope = ScopeOwn
 	f.fake.answerWith("docker builder prune", 0, "ID\tRECLAIMABLE\nTotal:\t1.2GB\n", "Flag --keep-storage has been deprecated")
-	f.fake.answer("docker exec "+hcBuilder, "Total:\t300MB\n")
-	body := f.cleanup.BuildCacheRequest(ctx, ptr(`{"dryRun":false}`)).Cache
+	f.reclaims = 300_000_000
+	body := f.cleanup.BuildCacheRequest(ctx, ptr(`{"dryRun":false,"keepImages":["golang:1.27","qits/workspace:1"]}`)).Cache
 	equalSlices(t, []string{
 		"docker builder prune --all --force --keep-storage 10737418240",
-		"docker exec " + hcBuilder + " buildctl prune --keep-storage 10738",
 	}, f.fake.lines())
+	equalSlices(t, []string{"dryRun=false pins=[golang:1.27 qits/workspace:1]"}, f.cleaned)
 	equal(t, int64(1_200_000_000), body.Host.ReclaimedBytes)
 	equal(t, true, body.Host.Error == nil)
 	equal(t, hcBuilder, body.Builders[0].Container)
@@ -534,7 +542,8 @@ func TestABuildCacheDryRunReadsEachCacheAndReclaimsNothing(t *testing.T) {
 	f.fake.answer("docker buildx du", "Reclaimable:\t290MB\nTotal:\t1GB\n")
 	r := f.cleanup.BuildCacheRequest(ctx, nil)
 	body := r.Cache
-	equalSlices(t, []string{"docker buildx du", "docker exec " + hcBuilder + " buildctl du"}, f.fake.lines())
+	equalSlices(t, []string{"docker buildx du"}, f.fake.lines())
+	equalSlices(t, []string{"dryRun=true pins=[]"}, f.cleaned)
 	equal(t, true, body.DryRun)
 	equal(t, int64(0), body.Host.ReclaimedBytes)
 	equal(t, "Reclaimable: 290MB; Total: 1GB", *body.Host.Detail)
@@ -550,6 +559,9 @@ func TestACacheDockerFailsIsItsOwnErrorAndTheOthersStillRun(t *testing.T) {
 	body := f.cleanup.BuildCacheRequest(ctx, ptr(`{"dryRun":false}`)).Cache
 	equal(t, "buildx: permission denied", *body.Host.Error)
 	equal(t, 1, len(body.Builders))
+	f.fails = "buildctl du: no answer"
+	body = f.cleanup.BuildCacheRequest(ctx, ptr(`{"dryRun":false}`)).Cache
+	equal(t, "buildctl du: no answer", *body.Builders[0].Error)
 }
 
 // --- through the docker frame ------------------------------------------------------------------
@@ -608,8 +620,8 @@ func TestTheScheduledPassOnAnOwnTargetPrunesTheBuildCacheAloneAndNeverTouchesAnI
 	_ = HostCleanupPass{Cleanup: f.cleanup, Log: discard()}.Run(ctx)
 	equalSlices(t, []string{
 		"docker builder prune --all --force --keep-storage 10737418240",
-		"docker exec " + hcBuilder + " buildctl prune --keep-storage 10738",
 	}, f.fake.lines())
+	equalSlices(t, []string{"dryRun=false pins=[]"}, f.cleaned)
 }
 
 func TestTheScheduledPassOnANodeTargetAlsoRemovesOldAnonymousVolumesButNeverAnImage(t *testing.T) {

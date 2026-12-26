@@ -57,6 +57,11 @@ func housekeepingOptions(l leases.Leases) housekeeping.Options {
 	if p, ok := l.(interface{ ProtectedImages() []string }); ok {
 		opts.ProtectedImages = p.ProtectedImages
 	}
+	if c, ok := l.(interface {
+		CleanBuilder(ctx context.Context, dryRun bool, pins []string) (int64, string, string)
+	}); ok {
+		opts.CleanBuilder = c.CleanBuilder
+	}
 	return opts
 }
 
