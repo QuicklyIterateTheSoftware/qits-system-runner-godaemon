@@ -140,8 +140,9 @@ its older duty, qits-node-tunnel. Every 5 minutes it asks the nodes' control ser
 
 The same program runs the agent's service for containers, `nodes-agent-docker.service`, whose unit the new program prints
 (`nodes-agent unit docker`). Once the new agent is up, the runner installs that unit where it is missing and keeps it
-current where it is there. It starts the service only when it was missing or running: one that a person stopped stays
-stopped. When the service does not stay up, the new agent stays: the runner takes the new unit off again, or puts the old
+current where it is there. What was there before is kept beside it, as `nodes-agent-docker.service.old`, or
+`nodes-agent-docker.service.absent` when there was none. It starts the service only when it was missing or running: one
+that a person stopped stays stopped. When the service does not stay up, the new agent stays: the runner takes the new unit off again, or puts the old
 one back, and says so in its log. When the agent itself is put back, its service for containers is put back with it.
 
 ## Contracts

@@ -22,7 +22,8 @@ const (
 	agentNoProgram  = 12 // the new program prints no unit: nothing was changed
 	agentBothFailed = 21 // the old one is back and does not stay up either
 	// agentDockerDown: the new agent is installed and up, but its service for containers did not stay up, or its unit could
-	// not be installed; that unit is back as it was, or the answer says that it is not.
+	// not be installed; that unit is back as it was, from what was kept beside it on the host, or the answer says that it
+	// is not.
 	agentDockerDown = 23
 )
 
@@ -35,10 +36,13 @@ const (
 //
 // The same program runs the service for containers, nodes-agent-docker.service, whose unit the new program prints with
 // "unit docker". Once the new agent is up, install writes that unit too, where it is missing or another one, and keeps what
-// was there before in the state directory: docker.service.old, or docker.absent when there was none. It starts the service
-// only when it was missing or running. When it does not stay up, the new agent stays, the unit for containers is taken
-// off again or the old one is put back, and the exit is 23. A program that prints no such unit leaves it alone. restore,
-// and the rollback of an install, put it back with the program.
+// was there before beside it on the host, as the program's unit keeps its .old: nodes-agent-docker.service.old, or
+// nodes-agent-docker.service.absent when there was none; systemd loads neither. The state directory is mounted
+// read-only, and nothing here writes under it. It starts the service only when it was missing or running. When it does
+// not stay up, the new agent stays, the unit for containers is taken off again or the old one is put back, and the exit
+// is 23. A program that prints no such unit leaves it alone. restore, and the rollback of an install, put it back with
+// the program. "nodes-agent uninstall" of nodes-control removes nodes-agent.service.old, but not yet
+// nodes-agent-docker.service.old or .absent.
 //
 // The old ones come back by renaming, which needs no space, and an answer says that they are back only when both are.
 //
@@ -52,8 +56,8 @@ B=$H/usr/local/bin/nodes-agent
 F=$H/etc/systemd/system/$U.service
 DU=nodes-agent-docker
 D=$H/etc/systemd/system/$DU.service
-K=$S/nodes-agent/docker.service.old
-A=$S/nodes-agent/docker.absent
+K=$D.old
+A=$D.absent
 no() { echo "$1"; [ "$2" = read ] && exit 0; exit 10; }
 [ -f "$F" ] && [ -f "$B" ] || no absent "$1"
 host() { nsenter -t 1 -m -u -i -n -p -- "$@"; }
@@ -78,8 +82,8 @@ up() {
   sleep 7; b=$(host systemctl show -p MainPID --value "$1")
   [ "$(host systemctl is-active "$1")" = active ] && [ -n "$a" ] && [ "$a" != 0 ] && [ "$a" = "$b" ]
 }
-# dback puts the unit for containers back as the markers say, and forgets them; $1 is 1 when it is to be restarted, 0 when
-# not, "" when it is while it runs. It fails when the unit could not be put back.
+# dback puts the unit for containers back as $K or $A beside it say, and forgets them; $1 is 1 when it is to be
+# restarted, 0 when not, "" when it is while it runs. It fails when the unit could not be put back.
 dback() {
   if [ -f "$K" ]; then
     cp -p "$K" "$D" && host systemctl daemon-reload || return 1

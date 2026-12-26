@@ -2,6 +2,7 @@ package edge
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -71,20 +72,58 @@ func joinedAgent(t *testing.T, program string) agentMachine {
 	}
 	stub(t, m.program, program)
 	write(t, m.unit, "[Service]\n# the old unit\n")
+	t.Cleanup(func() { m.writable(t) }) // so that TempDir can remove it
 	return m
 }
 
+func (m agentMachine) stageDirs() []string {
+	return []string{filepath.Join(m.dir, "state"), filepath.Join(m.dir, "state/nodes-agent")}
+}
+
+func (m agentMachine) writable(t *testing.T) {
+	for _, d := range m.stageDirs() {
+		if err := os.Chmod(d, 0o755); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+// stage is what lies under the state directory: path, size and time of each file.
+func (m agentMachine) stage(t *testing.T) string {
+	var found []string
+	err := filepath.Walk(filepath.Join(m.dir, "state"), func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		found = append(found, fmt.Sprintf("%s %d %d", path, info.Size(), info.ModTime().UnixNano()))
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Join(found, "\n")
+}
+
+// run runs the helper's script with the state directory read-only, as production mounts it (/state:ro). Root is not
+// stopped by the mode, so the script must not have changed anything under it either way.
 func (m agentMachine) run(t *testing.T, args ...string) scriptRun {
-	return runHostScript(t, m.dir, agentSystemctl, AgentScript, args...)
+	before := m.stage(t)
+	if os.Geteuid() != 0 {
+		for _, d := range m.stageDirs() {
+			if err := os.Chmod(d, 0o555); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	r := runHostScript(t, m.dir, agentSystemctl, AgentScript, args...)
+	m.writable(t)
+	eq(t, before, m.stage(t), "the helper writes nothing under its read-only state directory")
+	return r
 }
 
 func (m agentMachine) install(t *testing.T, program string) scriptRun {
 	write(t, filepath.Join(m.dir, "state", StagedAgent), program)
 	return m.run(t, "install", Sha256([]byte(program)), Sha256([]byte(readFile(t, m.program))))
-}
-
-func (m agentMachine) marker(name string) string {
-	return filepath.Join(m.dir, "state/nodes-agent", name)
 }
 
 func (m agentMachine) log(t *testing.T) string {
@@ -268,7 +307,7 @@ func TestTheAgentScriptInstallsTheServiceForContainers(t *testing.T) {
 	eq(t, "[Service]\nExecStart=/usr/local/bin/nodes-agent docker\n# of new\n", readFile(t, m.docker))
 	check(t, strings.Contains(m.log(t), "enable nodes-agent-docker\n"), m.log(t))
 	eq(t, 1, strings.Count(m.log(t), "restart nodes-agent-docker\n"))
-	check(t, exists(m.marker("docker.absent")) && !exists(m.marker("docker.service.old")))
+	check(t, exists(m.docker+".absent") && !exists(m.docker+".old"))
 	eq(t, 0, len(m.leftovers(t)))
 
 	// Put back with the program: gone again.
@@ -283,8 +322,8 @@ func TestTheAgentScriptTakesOverAServiceForContainers(t *testing.T) {
 	write(t, m.docker, handUnit) // a person installed it, and it runs
 	eq(t, scriptRun{0, "updated"}, m.install(t, next))
 	check(t, strings.Contains(readFile(t, m.docker), "# of new"), readFile(t, m.docker))
-	eq(t, handUnit, readFile(t, m.marker("docker.service.old")))
-	check(t, !exists(m.marker("docker.absent")))
+	eq(t, handUnit, readFile(t, m.docker+".old"))
+	check(t, !exists(m.docker+".absent"))
 	eq(t, 1, strings.Count(m.log(t), "restart nodes-agent-docker\n"))
 	check(t, !strings.Contains(m.log(t), "enable"), m.log(t))
 
@@ -301,7 +340,7 @@ func TestTheAgentScriptDoesNotStartAStoppedServiceForContainers(t *testing.T) {
 	eq(t, scriptRun{0, "updated"}, m.install(t, anAgent(buildB, "new")))
 	check(t, strings.Contains(readFile(t, m.docker), "# of new"), readFile(t, m.docker))
 	check(t, !strings.Contains(m.log(t), "nodes-agent-docker"), m.log(t))
-	eq(t, handUnit, readFile(t, m.marker("docker.service.old")))
+	eq(t, handUnit, readFile(t, m.docker+".old"))
 }
 
 func TestTheAgentScriptLeavesTheServiceForContainersOfAnAgentWithoutIt(t *testing.T) {
@@ -363,7 +402,7 @@ func TestTheAgentScriptPutsTheServiceForContainersBackWhenItsUnitCannotBeWritten
 	r = m.install(t, next)
 	eq(t, agentDockerDown, r.exit, r.out)
 	eq(t, handUnit, readFile(t, m.docker))
-	check(t, !exists(m.marker("docker.service.old")), "a part of a copy is no old unit")
+	check(t, !exists(m.docker+".old"), "a part of a copy is no old unit")
 	eq(t, 0, len(m.leftovers(t)))
 
 	// The old unit does not come back: the answer says so.
@@ -373,14 +412,14 @@ func TestTheAgentScriptPutsTheServiceForContainersBackWhenItsUnitCannotBeWritten
 	r = m.install(t, agentWith(buildB, "new", dockerCrash))
 	eq(t, agentDockerDown, r.exit, r.out)
 	eq(t, "updated; the service for containers did not stay up, and could not be put back", lastLine(r.out))
-	eq(t, handUnit, readFile(t, m.marker("docker.service.old")), "kept for a restore")
+	eq(t, handUnit, readFile(t, m.docker+".old"), "kept for a restore")
 }
 
 func TestTheAgentsRollbackLeavesTheServiceForContainers(t *testing.T) {
 	old := anAgent(buildA, "old")
 	m := joinedAgent(t, old)
 	write(t, m.docker, handUnit)
-	write(t, m.marker("docker.service.old"), "[Service]\n# of an earlier update\n") // not this one's
+	write(t, m.docker+".old", "[Service]\n# of an earlier update\n") // not this one's
 	eq(t, scriptRun{20, "rolled back"}, m.install(t, anAgent(buildB, "crash")))
 	eq(t, old, readFile(t, m.program))
 	eq(t, handUnit, readFile(t, m.docker))
