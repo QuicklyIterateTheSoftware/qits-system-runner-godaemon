@@ -7,11 +7,11 @@ require (
 	github.com/pact-foundation/pact-go/v2 v2.9.1
 	qits.wohlben.eu/qits-egress-golden-masters v0.20261225.111327
 	qits.wohlben.eu/qits-idp-golden-masters v0.20261226.175548
-	qits.wohlben.eu/qits-integrations-golib v0.20261226.184639
+	qits.wohlben.eu/qits-integrations-golib v0.20261226.185857
 	qits.wohlben.eu/qits-network-access-golden-masters v0.20261225.54952
 	qits.wohlben.eu/qits-observability-golden-masters v0.20261225.61424
 	qits.wohlben.eu/qits-system-golden-masters v0.20261226.165930
-	qits.wohlben.eu/qits-system-golib v0.20261226.180627
+	qits.wohlben.eu/qits-system-golib v0.20261226.190231
 )
 
 require (
