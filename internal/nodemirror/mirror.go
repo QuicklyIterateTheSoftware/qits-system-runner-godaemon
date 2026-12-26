@@ -289,6 +289,7 @@ type Area struct {
 	foreignWarned bool
 	resetWarned   int64
 	oldGone       bool // oldVolume is known to be gone
+	copyFailed    bool // the copy of oldVolume failed once
 	pulling       *pulling
 
 	stop     chan struct{}
@@ -824,6 +825,9 @@ func (a *Area) reconcile(ctx context.Context, cfg protocol.NodeMirror) {
 		a.foreignWarned = false
 		if built.Stamp == seen.Stamp {
 			a.settle()
+			if cfg.Git && !up(seen) && !a.prepareDirectory(ctx) {
+				return // docker starts no container whose directory is gone
+			}
 			a.startStopped(ctx, seen)
 			if cfg.Git && seen.Healthy() {
 				a.dropOldVolume(ctx)
@@ -854,8 +858,10 @@ func (a *Area) reconcile(ctx context.Context, cfg protocol.NodeMirror) {
 	a.create(ctx, cfg, built)
 }
 
+func up(seen Seen) bool { return seen.Status == "running" || seen.Status == "restarting" }
+
 func (a *Area) startStopped(ctx context.Context, seen Seen) {
-	if seen.Status == "running" || seen.Status == "restarting" {
+	if up(seen) {
 		return
 	}
 	argv, err := a.docker.Argv.StartByReference(a.container)
@@ -1127,7 +1133,20 @@ func (a *Area) createVolume(ctx context.Context, volume, purpose string) bool {
 		a.log.Warn(fmt.Sprintf("system-runner could not create %s: %s", volume, made.Detail()))
 		return false
 	}
-	return true
+	if volume != a.stateVolume || a.namesDirectory(ctx) {
+		return true
+	}
+	// Nothing in it is needed: the directory has the repositories.
+	why := a.removeVolume(ctx, volume)
+	if why == "" {
+		if made := a.run(ctx, argv, err); made.OK() && a.namesDirectory(ctx) {
+			a.log.Warn(fmt.Sprintf("system-runner made %s anew: it was not %s", volume, GitDirectory))
+			return true
+		}
+		why = "it could not be made anew"
+	}
+	a.log.Warn(fmt.Sprintf("system-runner runs no node mirror: %s is not %s: %s", volume, GitDirectory, why))
+	return false
 }
 
 func (a *Area) remove(ctx context.Context) bool {

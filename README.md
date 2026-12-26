@@ -107,10 +107,14 @@ into the other; between two docker volumes that is impossible. The mirror and th
 the volume `qits-system-runner-mirror-git-<id8>`, which only names it.
 
 - **The move:** the runner makes the directory before it makes the mirror, and copies docker's volume of before
-  (`…-mirror-state-<id8>`) into it, once. If the copy fails, the mirror starts empty and fetches from the githost. The old
-  volume goes once the mirror is healthy and no container mounts it.
+  (`…-mirror-state-<id8>`) into it, once. Without room for the copy, or when it fails, the mirror starts empty and fetches
+  from the githost. The old volume goes once the mirror answers that its git is ready and no container mounts it. The
+  preparer keeps it mounted until it is made anew: recreate it after the move.
 - **A reset** empties the directory. Workspaces keep what they linked.
 - **Taking a runner off a node** removes the volume and leaves the directory.
+- **After a rollback** to a runner that knows only docker's volume, reset the git mirror before you upgrade again: the
+  directory is out of date then, and is not filled again.
+- **One runner per host:** the path does not carry the runner's id.
 
 ## Replacing the node mirror
 

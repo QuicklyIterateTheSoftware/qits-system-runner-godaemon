@@ -260,6 +260,15 @@ func (f *Fake) Volume(name string, labels map[string]string) *Fake {
 	return f
 }
 
+// VolumeAt is Volume for one that names a directory of the host.
+func (f *Fake) VolumeAt(name, directory string, labels map[string]string) *Fake {
+	f.Volume(name, labels)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.volumeOpts[name] = map[string]string{"device": directory}
+	return f
+}
+
 // DropVolume removes a volume as docker does behind the runner's back.
 func (f *Fake) DropVolume(name string) *Fake {
 	f.mu.Lock()
@@ -537,6 +546,9 @@ func (f *Fake) model(args []string) Answer {
 		case "inspect":
 			if _, ok := f.volumes[last]; !ok {
 				return Answer{Code: 1, Err: "Error response from daemon: get " + last + ": no such volume\n"}
+			}
+			if len(args) > 3 && strings.Contains(args[3], `"device"`) {
+				return Answer{Out: f.volumeOpts[last]["device"] + "\n"}
 			}
 			return Answer{Out: last + "\n"}
 		case "rm":
