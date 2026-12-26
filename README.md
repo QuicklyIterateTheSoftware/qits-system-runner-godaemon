@@ -99,6 +99,19 @@ without a project sees the shared files, as before.
 - A short helper container makes the paths before the first lease of a project.
 - The volume outlives its leases and every purge. The decommission removes it.
 
+## Where the node mirror keeps its repositories
+
+The git repositories are a directory of the host, `/srv/qits/mirror/githost/<project id>/<name>.git` (qits-5400,
+`internal/nodemirror/directory.go`), beside `/srv/qits/workspaces`. A container that mounts `/srv/qits` can hard-link the one
+into the other; between two docker volumes that is impossible. The mirror and the release commands mount the directory through
+the volume `qits-system-runner-mirror-git-<id8>`, which only names it.
+
+- **The move:** the runner makes the directory before it makes the mirror, and copies docker's volume of before
+  (`…-mirror-state-<id8>`) into it, once. If the copy fails, the mirror starts empty and fetches from the githost. The old
+  volume goes once the mirror is healthy and no container mounts it.
+- **A reset** empties the directory. Workspaces keep what they linked.
+- **Taking a runner off a node** removes the volume and leaves the directory.
+
 ## Replacing the node mirror
 
 A release command reads its git, artifacts and images through the node mirror and cannot resume a download. So a healthy

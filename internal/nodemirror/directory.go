@@ -1,0 +1,111 @@
+package nodemirror
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/names"
+	"qits.wohlben.eu/qits-system-runner-godaemon/internal/leases/volumes"
+)
+
+// The mirror's git repositories are a directory of the host below /srv/qits (qits-5400), beside those of
+// the workspaces: a container that mounts /srv/qits can hard-link the one into the other, which no two
+// docker volumes allow. The mirror and its readers mount the directory by a volume that names it, so a
+// release's view and the question who mounts it stay docker's.
+
+const (
+	// HostRoot is the directory of the platform on the host.
+	HostRoot = "/srv/qits"
+	// GitDirectory holds the repositories, <project id>/<name>.git.
+	GitDirectory = HostRoot + "/mirror/githost"
+	// PrepareArg0 and EmptyArg0 name the helpers' scripts.
+	PrepareArg0 = "qits-node-git-prepare"
+	EmptyArg0   = "qits-node-git-empty"
+	// OldTarget is where the volume of before is copied from.
+	OldTarget = "/old"
+	// CopyDeadline bounds the one copy, about 2 GB from disk to disk.
+	CopyDeadline = 10 * time.Minute
+
+	// PrepareScript makes the directories, and fills the mirror's from the volume of before, whole or not at
+	// all: a copy that fails leaves an empty one, which the mirror fills from the githost. 10001 is the
+	// mirror's user. Nobody else on the host may look into /srv/qits.
+	PrepareScript = `set -eu
+umask 022
+cd ` + HostRoot + `
+chmod 0711 .
+mkdir -p mirror workspaces
+chmod 0700 mirror workspaces
+[ ! -d mirror/githost ] || exit 0
+rm -rf mirror/.githost.part
+if [ -d ` + OldTarget + ` ] && ! cp -a ` + OldTarget + ` mirror/.githost.part; then
+  echo 'the copy failed, the mirror starts empty'
+  rm -rf mirror/.githost.part
+fi
+mkdir -p mirror/.githost.part
+chown 10001:10001 mirror/.githost.part
+chmod 0755 mirror/.githost.part
+mv mirror/.githost.part mirror/githost
+`
+	// EmptyScript ends the repositories. What a workspace links stays with the workspace.
+	EmptyScript = `rm -rf ` + HostRoot + `/mirror/githost ` + HostRoot + `/mirror/.githost.part`
+)
+
+// prepareDirectory has GitDirectory exist before the mirror mounts it; false when it could not be made.
+func (a *Area) prepareDirectory(ctx context.Context) bool {
+	image := a.helper(ctx)
+	if image == "" {
+		return false // the helper has said why
+	}
+	old, err := volumes.Exists(ctx, a.docker, a.oldVolume, a.askDeadline())
+	if err != nil {
+		a.log.Warn("system-runner runs no node mirror yet: docker did not say whether " + a.oldVolume + " is there")
+		return false
+	}
+	run := a.helpers.Removed(image, a.helpers.Name(a.writer)).Network("none").Volume(HostRoot + ":" + HostRoot)
+	if old {
+		run = run.Volume(a.oldVolume + ":" + OldTarget + ":ro")
+	}
+	made := a.helpFor(ctx, run.Entrypoint("/bin/sh").Args("-c", PrepareScript, PrepareArg0).Build(), "", CopyDeadline)
+	if !made.OK() {
+		a.log.Warn(fmt.Sprintf("system-runner runs no node mirror: %s could not be made: %s", GitDirectory, names.Brief(made.Detail())))
+		return false
+	}
+	if said := names.Brief(made.Stdout); said != "" {
+		a.log.Warn("system-runner made " + GitDirectory + ": " + said)
+	}
+	return true
+}
+
+// emptyDirectory removes GitDirectory: "" when done, else why not.
+func (a *Area) emptyDirectory(ctx context.Context) string {
+	image := a.helper(ctx)
+	if image == "" {
+		return "no image is known to empty " + GitDirectory + " with"
+	}
+	gone := a.helpFor(ctx, a.helpers.Removed(image, a.helpers.Name(a.writer)).Network("none").Volume(HostRoot+":"+HostRoot).
+		Entrypoint("/bin/sh").Args("-c", EmptyScript, EmptyArg0).Build(), "", CopyDeadline)
+	if !gone.OK() {
+		return GitDirectory + " could not be emptied: " + names.Brief(gone.Detail())
+	}
+	return ""
+}
+
+// dropOldVolume removes the volume of before once the mirror is healthy on the directory and nothing
+// mounts it any more: a release that began before still reads it.
+func (a *Area) dropOldVolume(ctx context.Context) {
+	if a.oldGone {
+		return
+	}
+	there, err := volumes.Exists(ctx, a.docker, a.oldVolume, a.askDeadline())
+	if err != nil {
+		return
+	}
+	if there {
+		if a.heldBy(ctx, a.oldVolume) != "" || a.removeVolume(ctx, a.oldVolume) != "" {
+			return
+		}
+		a.log.Info("system-runner removed " + a.oldVolume + ": its node mirror's repositories are in " + GitDirectory)
+	}
+	a.oldGone = true
+}

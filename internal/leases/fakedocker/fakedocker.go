@@ -534,6 +534,11 @@ func (f *Fake) model(args []string) Answer {
 			return Answer{Out: last + "\n"}
 		case "ls":
 			return Answer{Out: lines(list(f.volumes, args[2:]))}
+		case "inspect":
+			if _, ok := f.volumes[last]; !ok {
+				return Answer{Code: 1, Err: "Error response from daemon: get " + last + ": no such volume\n"}
+			}
+			return Answer{Out: last + "\n"}
 		case "rm":
 			code, errs := 0, ""
 			for _, a := range args[2:] {

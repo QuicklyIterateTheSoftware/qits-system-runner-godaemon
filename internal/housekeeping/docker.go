@@ -102,6 +102,7 @@ func NewDockerOperations(targetID string, d *runner.Docker, cleanup *HostCleanup
 		mirrorLabel:     identity.DriverNamespace() + "mirror",
 		mirrorContainer: identity.MustNodeName(targetID, "mirror"),
 		mirrorVolumes: map[string]bool{
+			identity.MustNodeName(targetID, "mirror-git"):       true,
 			identity.MustNodeName(targetID, "mirror-state"):     true,
 			identity.MustNodeName(targetID, "mirror-artifacts"): true,
 			identity.MustNodeName(targetID, "mirror-images"):    true,

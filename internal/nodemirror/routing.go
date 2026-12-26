@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"qits.wohlben.eu/qits-integrations-golib/docker"
 	"qits.wohlben.eu/qits-system-golib/protocol"
@@ -259,7 +260,11 @@ func (a *Area) openState(ctx context.Context) {
 // on a timeout its container removed in the background; file is what it
 // writes ("" none), written again at the next look.
 func (a *Area) help(ctx context.Context, spec docker.HostRunSpec, file string) runner.DockerResult {
-	r := a.helpers.Run(ctx, spec, a.docker.Deadline)
+	return a.helpFor(ctx, spec, file, a.docker.Deadline)
+}
+
+func (a *Area) helpFor(ctx context.Context, spec docker.HostRunSpec, file string, deadline time.Duration) runner.DockerResult {
+	r := a.helpers.Run(ctx, spec, deadline)
 	if r.TimedOut {
 		a.mu.Lock()
 		a.timedOutHelpers[spec.Name] = true

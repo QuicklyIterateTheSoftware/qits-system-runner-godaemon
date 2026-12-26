@@ -562,7 +562,7 @@ func TestItsNamesAreDerivedAndItsTeardownRemovesContainersBeforeVolumes(t *testi
 		{Kind: runner.TeardownContainer, Name: mirrorName},
 		{Kind: runner.TeardownContainer, Name: writerBase},
 		{Kind: runner.TeardownContainer, Name: proberBase},
-		{Kind: runner.TeardownVolume, Name: stateVol},
+		{Kind: runner.TeardownVolume, Name: stateVol}, {Kind: runner.TeardownVolume, Name: oldVol},
 		{Kind: runner.TeardownVolume, Name: artsVol},
 		{Kind: runner.TeardownVolume, Name: imagesVol},
 		{Kind: runner.TeardownVolume, Name: nodeGitVol},

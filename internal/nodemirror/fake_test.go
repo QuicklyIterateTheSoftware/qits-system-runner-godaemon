@@ -31,7 +31,7 @@ var _ leases.Mirror = (*nodemirror.Area)(nil)
 const (
 	target     = "r1"
 	mirrorName = "qits-system-runner-mirror-r1"
-	stateVol   = "qits-system-runner-mirror-state-r1"
+	stateVol   = "qits-system-runner-mirror-git-r1"
 	nodeGitVol = "qits-system-runner-node-git-r1"
 	artsVol    = "qits-system-runner-mirror-artifacts-r1"
 	imagesVol  = "qits-system-runner-mirror-images-r1"

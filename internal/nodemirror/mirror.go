@@ -56,7 +56,8 @@ import (
 
 const (
 	Mirror           = "mirror"
-	StatePurpose     = "mirror-state"
+	StatePurpose     = "mirror-git"
+	OldStatePurpose  = "mirror-state" // docker's own volume, before GitDirectory
 	ArtifactsPurpose = "mirror-artifacts"
 	ImagesPurpose    = "mirror-images"
 	NodeGitPurpose   = "node-git"
@@ -251,6 +252,7 @@ type Area struct {
 	askAgain  time.Duration
 
 	container, stateVolume, artifactsVolume, imagesVolume, nodeGitVolume string
+	oldVolume                                                            string
 	writer, prober, imagesNetwork                                        string
 
 	// converging is held by one convergence at a time: never by a lease lane.
@@ -286,6 +288,7 @@ type Area struct {
 	refused       *protocol.NodeMirror
 	foreignWarned bool
 	resetWarned   int64
+	oldGone       bool // oldVolume is known to be gone
 	pulling       *pulling
 
 	stop     chan struct{}
@@ -326,8 +329,8 @@ func New(env runner.Env, o Options) (*Area, error) {
 		a.askAgain = AskAgainAfter
 	}
 	names := []*string{&a.container, &a.stateVolume, &a.artifactsVolume, &a.imagesVolume, &a.nodeGitVolume,
-		&a.writer, &a.prober}
-	for i, purpose := range []string{Mirror, StatePurpose, ArtifactsPurpose, ImagesPurpose, NodeGitPurpose, Writer, Prober} {
+		&a.writer, &a.prober, &a.oldVolume}
+	for i, purpose := range []string{Mirror, StatePurpose, ArtifactsPurpose, ImagesPurpose, NodeGitPurpose, Writer, Prober, OldStatePurpose} {
 		n, err := owned(id, purpose)
 		if err != nil {
 			return nil, err
@@ -371,7 +374,7 @@ func owned(targetID, purpose string) (string, error) {
 // Container is qits-system-runner-mirror-<id8>.
 func (a *Area) Container() string { return a.container }
 
-// StateVolume is the git state volume.
+// StateVolume is the git state volume, which is GitDirectory.
 func (a *Area) StateVolume() string { return a.stateVolume }
 
 // ArtifactsVolume is the artifacts cache (qits-3004).
@@ -424,7 +427,7 @@ func (a *Area) Teardown() []runner.TeardownItem {
 		items = append(items, runner.TeardownItem{Kind: runner.TeardownContainer, Name: n})
 	}
 	a.mu.Unlock()
-	for _, v := range []string{a.stateVolume, a.artifactsVolume, a.imagesVolume, a.nodeGitVolume} {
+	for _, v := range []string{a.stateVolume, a.oldVolume, a.artifactsVolume, a.imagesVolume, a.nodeGitVolume} {
 		items = append(items, runner.TeardownItem{Kind: runner.TeardownVolume, Name: v})
 	}
 	return items
@@ -661,8 +664,15 @@ func (a *Area) resetVolume(ctx context.Context, volume string) string {
 	if seen.Presence == buildplane.Foreign {
 		return "a container named " + a.container + " is not this runner's node mirror"
 	}
+	git := volume == a.stateVolume
 	if held := a.heldBy(ctx, volume); held != "" {
 		return held
+	}
+	if git {
+		// Else the next mirror would be filled from it again.
+		if held := a.heldBy(ctx, a.oldVolume); held != "" {
+			return held
+		}
 	}
 	if waits := a.mayStop(ctx, seen); waits != "" {
 		return waits
@@ -673,6 +683,18 @@ func (a *Area) resetVolume(ctx context.Context, volume string) string {
 	if seen.Presence == buildplane.Present && !a.remove(ctx) {
 		return a.container + " could not be removed"
 	}
+	if git {
+		if kept := a.removeVolume(ctx, a.oldVolume); kept != "" {
+			return kept
+		}
+	}
+	if kept := a.removeVolume(ctx, volume); kept != "" || !git {
+		return kept
+	}
+	return a.emptyDirectory(ctx) // docker removes the volume, not the directory it is
+}
+
+func (a *Area) removeVolume(ctx context.Context, volume string) string {
 	argv, err := a.docker.Argv.VolumeRm(volume)
 	if gone := a.run(ctx, argv, err); !gone.OK() && !names.Absent(gone.Detail()) {
 		return volume + " could not be removed: " + gone.Detail()
@@ -803,6 +825,9 @@ func (a *Area) reconcile(ctx context.Context, cfg protocol.NodeMirror) {
 		if built.Stamp == seen.Stamp {
 			a.settle()
 			a.startStopped(ctx, seen)
+			if cfg.Git && seen.Healthy() {
+				a.dropOldVolume(ctx)
+			}
 			return
 		}
 		a.keep(seen.Stamp, gateway, buildGateway)
@@ -1041,7 +1066,7 @@ func (a *Area) Stamp(spec docker.ContainerSpec, env []KV, cfg protocol.NodeMirro
 }
 
 func (a *Area) create(ctx context.Context, cfg protocol.NodeMirror, built Desired) {
-	if cfg.Git && !a.createVolume(ctx, a.stateVolume, "state") {
+	if cfg.Git && (!a.prepareDirectory(ctx) || !a.createVolume(ctx, a.stateVolume, "state")) {
 		return
 	}
 	if cfg.Artifacts && !a.createVolume(ctx, a.artifactsVolume, "artifacts") {
@@ -1092,7 +1117,11 @@ func redact(text string, cfg protocol.NodeMirror) string {
 }
 
 func (a *Area) createVolume(ctx context.Context, volume, purpose string) bool {
-	argv, err := a.docker.Argv.VolumeCreate(a.docker.Namespace, docker.VolumeSpec{Name: volume},
+	spec := docker.VolumeSpec{Name: volume}
+	if volume == a.stateVolume {
+		spec.Directory = GitDirectory
+	}
+	argv, err := a.docker.Argv.VolumeCreate(a.docker.Namespace, spec,
 		map[string]string{StampLabel(): purpose})
 	if made := a.run(ctx, argv, err); !made.OK() {
 		a.log.Warn(fmt.Sprintf("system-runner could not create %s: %s", volume, made.Detail()))
