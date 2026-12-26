@@ -21,7 +21,8 @@ import (
 //   - The control service of the nodes says when: it lets one node update after the other, the platform host last, and
 //     stops at the first failure. Its contract is docs/contract.md, section 12, of nodes-control-goservice.
 //   - What counts is the program's build, which a release that does not change the agent leaves as it was.
-//   - The systemd unit is swapped with the program.
+//   - The systemd unit is swapped with the program, and so is the unit of its service for containers, nodes-agent-docker,
+//     which is installed where it is missing. When that service does not stay up, the new agent stays and the update counts.
 //   - An agent that stays up but does not reach the control service is put back too, if the one before it did, and only
 //     while this runner reaches the service itself all the time: an outage of the service puts nothing back.
 //
@@ -226,8 +227,12 @@ func (a *NodesAgent) install(ctx context.Context, state agentState, answer Agent
 	result := a.host.InstallAgent(context.WithoutCancel(ctx), offer.SHA256, a.installed.SHA256)
 	a.readAt = time.Time{}
 	switch {
-	case result.OK():
+	case result.OK() || result.ExitCode == agentDockerDown:
 		a.log.Info(fmt.Sprintf("system-runner installed nodes-agent %s (%s)", offer.Version, briefDigest(offer.Build)))
+		if result.ExitCode == agentDockerDown { // the agent is up; its service for containers is as it was before
+			a.log.Warn(fmt.Sprintf("system-runner updated nodes-agent to %s, but its service for containers did not stay up: %s",
+				offer.Version, clip(lastLine(result.Stdout))))
+		}
 		a.installed = InstalledAgent{SHA256: offer.SHA256, Build: offer.Build}
 		if offer.ExpectReport {
 			a.watch(ctx, agentState{Installing: &offer})

@@ -9,17 +9,27 @@ import (
 	"time"
 )
 
-// The stub's agent stays up unless its program has the word "crash" in it, and is stopped while host/stopped exists.
+// The stub's agent stays up unless its program has the word "crash" in it, and is stopped while host/stopped exists. Its
+// service for containers is inactive while host/stopped-docker exists or its unit is absent, and stays up unless its unit
+// has the word "crash" in it. The unit is the last argument.
 const agentSystemctl = `#!/bin/sh
 H=$QITS_HOST_ROOT
 B=$H/usr/local/bin/nodes-agent
+D=$H/etc/systemd/system/nodes-agent-docker.service
+for u; do :; done
+c=$B
+[ "$u" = nodes-agent-docker ] && c=$D
 case "$1" in
   is-active)
-    [ -f "$H/stopped" ] && { echo inactive; exit 3; }
-    grep -q crash "$B" && { echo activating; exit 3; }
+    if [ "$u" = nodes-agent-docker ]; then
+      { [ -f "$H/stopped-docker" ] || [ ! -f "$D" ]; } && { echo inactive; exit 3; }
+    else
+      [ -f "$H/stopped" ] && { echo inactive; exit 3; }
+    fi
+    grep -q crash "$c" && { echo activating; exit 3; }
     echo active ;;
   show)
-    if grep -q crash "$B"; then echo x >> "$H/pids"; wc -l < "$H/pids" | tr -d ' '; else echo 42; fi ;;
+    if grep -q crash "$c"; then echo x >> "$H/pids"; wc -l < "$H/pids" | tr -d ' '; else echo 42; fi ;;
   *) echo "$*" >> "$H/systemctl.log" ;;
 esac
 `
@@ -29,20 +39,31 @@ const (
 	buildB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 )
 
-// anAgent is a program that prints a unit, with a build unless that is "".
-func anAgent(build, word string) string {
+// anAgent is a program that prints a unit, and one for containers, with a build unless that is "".
+func anAgent(build, word string) string { return agentWith(build, word, word) }
+
+// agentWith is anAgent whose unit for containers ends with docker, which printf reads; none when docker is "".
+func agentWith(build, word, docker string) string {
 	mark := ""
 	if build != "" {
 		mark = "\x00x" + "nodes-agent-build:" + build + "abc\x00\n"
 	}
-	return "#!/bin/sh\n[ \"$1\" = unit ] && printf '[Service]\\nExecStart=/usr/local/bin/nodes-agent run\\n# of " + word + "\\n'\nexit 0\n" + mark
+	units := ""
+	if docker != "" {
+		units = "[ \"$1\" = unit ] && [ \"${2:-}\" = docker ] && { printf '[Service]\\nExecStart=/usr/local/bin/nodes-agent docker\\n# of " + docker + "\\n'; exit 0; }\n"
+	}
+	return "#!/bin/sh\n" + units + "[ \"$1\" = unit ] && printf '[Service]\\nExecStart=/usr/local/bin/nodes-agent run\\n# of " + word + "\\n'\nexit 0\n" + mark
 }
 
-type agentMachine struct{ dir, program, unit string }
+// dockerCrash is the word of a unit for containers that does not stay up; the program itself has no "crash" in it.
+const dockerCrash = "cr\\141sh"
+
+type agentMachine struct{ dir, program, unit, docker string }
 
 func joinedAgent(t *testing.T, program string) agentMachine {
 	dir := t.TempDir()
-	m := agentMachine{dir, filepath.Join(dir, "host/usr/local/bin/nodes-agent"), filepath.Join(dir, "host/etc/systemd/system/nodes-agent.service")}
+	m := agentMachine{dir, filepath.Join(dir, "host/usr/local/bin/nodes-agent"), filepath.Join(dir, "host/etc/systemd/system/nodes-agent.service"),
+		filepath.Join(dir, "host/etc/systemd/system/nodes-agent-docker.service")}
 	for _, d := range []string{filepath.Dir(m.program), filepath.Dir(m.unit), filepath.Join(dir, "state/nodes-agent")} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
@@ -60,6 +81,10 @@ func (m agentMachine) run(t *testing.T, args ...string) scriptRun {
 func (m agentMachine) install(t *testing.T, program string) scriptRun {
 	write(t, filepath.Join(m.dir, "state", StagedAgent), program)
 	return m.run(t, "install", Sha256([]byte(program)), Sha256([]byte(readFile(t, m.program))))
+}
+
+func (m agentMachine) marker(name string) string {
+	return filepath.Join(m.dir, "state/nodes-agent", name)
 }
 
 func (m agentMachine) log(t *testing.T) string {
@@ -93,7 +118,8 @@ func TestTheAgentScriptInstalls(t *testing.T) {
 	eq(t, next, readFile(t, m.program))
 	check(t, strings.Contains(readFile(t, m.unit), "# of new"), "the unit comes with the program")
 	eq(t, old, readFile(t, m.program+".old"))
-	eq(t, "daemon-reload\nreset-failed nodes-agent\nrestart nodes-agent\n", m.log(t))
+	eq(t, "daemon-reload\nreset-failed nodes-agent\nrestart nodes-agent\n"+
+		"daemon-reload\nenable nodes-agent-docker\ndaemon-reload\nreset-failed nodes-agent-docker\nrestart nodes-agent-docker\n", m.log(t))
 	eq(t, 0, len(m.leftovers(t)))
 
 	eq(t, scriptRun{0, "restored"}, m.run(t, "restore", Sha256([]byte(next))))
@@ -231,4 +257,132 @@ func TestTheAgentScriptSaysWhenTheOldOneIsNotBack(t *testing.T) {
 			}
 		})
 	}
+}
+
+const handUnit = "[Service]\nExecStart=/usr/local/bin/nodes-agent docker\n# by hand\n"
+
+func TestTheAgentScriptInstallsTheServiceForContainers(t *testing.T) {
+	old, next := anAgent(buildA, "old"), anAgent(buildB, "new")
+	m := joinedAgent(t, old)
+	eq(t, scriptRun{0, "updated"}, m.install(t, next))
+	eq(t, "[Service]\nExecStart=/usr/local/bin/nodes-agent docker\n# of new\n", readFile(t, m.docker))
+	check(t, strings.Contains(m.log(t), "enable nodes-agent-docker\n"), m.log(t))
+	eq(t, 1, strings.Count(m.log(t), "restart nodes-agent-docker\n"))
+	check(t, exists(m.marker("docker.absent")) && !exists(m.marker("docker.service.old")))
+	eq(t, 0, len(m.leftovers(t)))
+
+	// Put back with the program: gone again.
+	eq(t, scriptRun{0, "restored"}, m.run(t, "restore", Sha256([]byte(next))))
+	check(t, !exists(m.docker), "the unit for containers was missing before")
+	check(t, strings.Contains(m.log(t), "disable --now nodes-agent-docker\n"), m.log(t))
+}
+
+func TestTheAgentScriptTakesOverAServiceForContainers(t *testing.T) {
+	old, next := anAgent(buildA, "old"), anAgent(buildB, "new")
+	m := joinedAgent(t, old)
+	write(t, m.docker, handUnit) // a person installed it, and it runs
+	eq(t, scriptRun{0, "updated"}, m.install(t, next))
+	check(t, strings.Contains(readFile(t, m.docker), "# of new"), readFile(t, m.docker))
+	eq(t, handUnit, readFile(t, m.marker("docker.service.old")))
+	check(t, !exists(m.marker("docker.absent")))
+	eq(t, 1, strings.Count(m.log(t), "restart nodes-agent-docker\n"))
+	check(t, !strings.Contains(m.log(t), "enable"), m.log(t))
+
+	eq(t, scriptRun{0, "restored"}, m.run(t, "restore", Sha256([]byte(next))))
+	eq(t, handUnit, readFile(t, m.docker))
+	eq(t, 2, strings.Count(m.log(t), "restart nodes-agent-docker\n"), "it runs, so it is restarted with its old unit")
+	check(t, !strings.Contains(m.log(t), "disable"), m.log(t))
+}
+
+func TestTheAgentScriptDoesNotStartAStoppedServiceForContainers(t *testing.T) {
+	m := joinedAgent(t, anAgent(buildA, "old"))
+	write(t, m.docker, handUnit)
+	write(t, filepath.Join(m.dir, "host/stopped-docker"), "")
+	eq(t, scriptRun{0, "updated"}, m.install(t, anAgent(buildB, "new")))
+	check(t, strings.Contains(readFile(t, m.docker), "# of new"), readFile(t, m.docker))
+	check(t, !strings.Contains(m.log(t), "nodes-agent-docker"), m.log(t))
+	eq(t, handUnit, readFile(t, m.marker("docker.service.old")))
+}
+
+func TestTheAgentScriptLeavesTheServiceForContainersOfAnAgentWithoutIt(t *testing.T) {
+	next := agentWith(buildB, "new", "")
+	m := joinedAgent(t, anAgent(buildA, "old"))
+	eq(t, scriptRun{0, "updated"}, m.install(t, next))
+	check(t, !exists(m.docker))
+	eq(t, "daemon-reload\nreset-failed nodes-agent\nrestart nodes-agent\n", m.log(t))
+	eq(t, 0, len(m.leftovers(t)))
+
+	m = joinedAgent(t, anAgent(buildA, "old"))
+	write(t, m.docker, handUnit)
+	eq(t, scriptRun{0, "updated"}, m.install(t, next))
+	eq(t, handUnit, readFile(t, m.docker))
+	eq(t, scriptRun{0, "restored"}, m.run(t, "restore", Sha256([]byte(next))))
+	eq(t, handUnit, readFile(t, m.docker), "nothing of it was kept, so nothing is put back")
+	check(t, !strings.Contains(m.log(t), "nodes-agent-docker"), m.log(t))
+}
+
+func TestTheAgentScriptKeepsTheAgentWhenTheServiceForContainersDoesNotStayUp(t *testing.T) {
+	old, next := anAgent(buildA, "old"), agentWith(buildB, "new", dockerCrash)
+	m := joinedAgent(t, old)
+	r := m.install(t, next)
+	eq(t, scriptRun{agentDockerDown, "updated; the service for containers did not stay up and was taken off"}, r)
+	eq(t, next, readFile(t, m.program), "no rollback of the agent")
+	check(t, strings.Contains(readFile(t, m.unit), "# of new"))
+	check(t, !exists(m.docker))
+	check(t, strings.Contains(m.log(t), "disable --now nodes-agent-docker\n"), m.log(t))
+	eq(t, 0, len(m.leftovers(t)))
+	// It is back already: a restore of the agent leaves it.
+	eq(t, scriptRun{0, "restored"}, m.run(t, "restore", Sha256([]byte(next))))
+	eq(t, 1, strings.Count(m.log(t), "disable --now nodes-agent-docker\n"))
+
+	m = joinedAgent(t, old)
+	write(t, m.docker, handUnit)
+	r = m.install(t, next)
+	eq(t, scriptRun{agentDockerDown, "updated; the service for containers did not stay up and was put back"}, r)
+	eq(t, next, readFile(t, m.program))
+	check(t, strings.Contains(readFile(t, m.unit), "# of new"))
+	eq(t, handUnit, readFile(t, m.docker))
+	eq(t, 2, strings.Count(m.log(t), "restart nodes-agent-docker\n"), "restarted with the new unit, and again with the old one")
+	check(t, !strings.Contains(m.log(t), "disable"), m.log(t))
+}
+
+func TestTheAgentScriptPutsTheServiceForContainersBackWhenItsUnitCannotBeWritten(t *testing.T) {
+	next := anAgent(buildB, "new")
+	m := joinedAgent(t, anAgent(buildA, "old"))
+	fails(t, m.dir, "mv", "*docker.service.new*")
+	r := m.install(t, next)
+	eq(t, agentDockerDown, r.exit, r.out)
+	eq(t, "updated; the service for containers could not be installed and was taken off", lastLine(r.out))
+	eq(t, next, readFile(t, m.program))
+	check(t, !exists(m.docker))
+	eq(t, 0, len(m.leftovers(t)))
+
+	m = joinedAgent(t, anAgent(buildA, "old"))
+	write(t, m.docker, handUnit)
+	fails(t, m.dir, "cp", "*docker.service.old")
+	r = m.install(t, next)
+	eq(t, agentDockerDown, r.exit, r.out)
+	eq(t, handUnit, readFile(t, m.docker))
+	check(t, !exists(m.marker("docker.service.old")), "a part of a copy is no old unit")
+	eq(t, 0, len(m.leftovers(t)))
+
+	// The old unit does not come back: the answer says so.
+	m = joinedAgent(t, anAgent(buildA, "old"))
+	write(t, m.docker, handUnit)
+	fails(t, m.dir, "cp", "*docker.service.old*nodes-agent-docker.service")
+	r = m.install(t, agentWith(buildB, "new", dockerCrash))
+	eq(t, agentDockerDown, r.exit, r.out)
+	eq(t, "updated; the service for containers did not stay up, and could not be put back", lastLine(r.out))
+	eq(t, handUnit, readFile(t, m.marker("docker.service.old")), "kept for a restore")
+}
+
+func TestTheAgentsRollbackLeavesTheServiceForContainers(t *testing.T) {
+	old := anAgent(buildA, "old")
+	m := joinedAgent(t, old)
+	write(t, m.docker, handUnit)
+	write(t, m.marker("docker.service.old"), "[Service]\n# of an earlier update\n") // not this one's
+	eq(t, scriptRun{20, "rolled back"}, m.install(t, anAgent(buildB, "crash")))
+	eq(t, old, readFile(t, m.program))
+	eq(t, handUnit, readFile(t, m.docker))
+	check(t, !strings.Contains(m.log(t), "nodes-agent-docker"), m.log(t))
 }

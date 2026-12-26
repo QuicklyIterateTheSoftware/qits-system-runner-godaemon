@@ -43,7 +43,7 @@ func (n *agentNode) InstallAgent(_ context.Context, sha, installed string) runne
 	if installed != n.on.SHA256 {
 		return failed(agentMoved, "moved")
 	}
-	if n.result.OK() {
+	if n.result.OK() || n.result.ExitCode == agentDockerDown {
 		n.on = InstalledAgent{SHA256: sha, Build: buildB}
 	}
 	return n.result
@@ -170,6 +170,43 @@ func TestAnAgentThatDoesNotStayUpIsNotTriedAgain(t *testing.T) {
 	eq(t, []string{"install", "install"}, n.did)
 	n.round()
 	check(t, n.asked[len(n.asked)-1].Failed == nil, "the failure is over")
+}
+
+// The new agent is up, but its service for containers is not: installed all the same, and watched as such.
+func TestAnAgentWhoseServiceForContainersDoesNotStayUpIsInstalled(t *testing.T) {
+	const said = "updated; the service for containers did not stay up and was taken off"
+	n := newAgentNode(t)
+	n.result = runner.DockerResult{ExitCode: agentDockerDown, Stdout: said + "\n", Stderr: "Job failed\n"}
+	n.round()
+	eq(t, []string{"install"}, n.did)
+	eq(t, buildB, n.asked[len(n.asked)-1].Installed)
+	check(t, n.asked[len(n.asked)-1].Failed == nil, "not reported as failed")
+	eq(t, agentState{}, n.agent.load())
+	check(t, strings.Contains(n.log.String(), "level=WARN msg=\"system-runner updated nodes-agent to 2, but its service for containers did not stay up: "+said+"\""), n.log.String())
+	check(t, strings.Contains(n.log.String(), "it reaches the control service"), "confirmed like any other")
+	check(t, !strings.Contains(n.log.String(), "could not update"), n.log.String())
+	n.round()
+	eq(t, []string{"install"}, n.did)
+
+	// One that does not reach the control service is put back as any other.
+	n = newAgentNode(t)
+	n.answer = offers(false)
+	n.result = runner.DockerResult{ExitCode: agentDockerDown, Stdout: said}
+	n.round()
+	eq(t, []string{"install", "restore"}, n.did)
+
+	// One that is silent by nature is not watched; the next node need not wait.
+	n = newAgentNode(t)
+	n.answer = func(n *agentNode, ask AgentAsk) (AgentAnswer, error) {
+		a, err := offers(false)(n, ask)
+		a.ExpectReport = false
+		return a, err
+	}
+	n.result = runner.DockerResult{ExitCode: agentDockerDown, Stdout: said}
+	n.round()
+	eq(t, []string{"install"}, n.did)
+	eq(t, buildB, n.asked[len(n.asked)-1].Installed)
+	eq(t, agentState{}, n.agent.load())
 }
 
 func TestAnAgentThatDoesNotReachTheServiceIsPutBack(t *testing.T) {
